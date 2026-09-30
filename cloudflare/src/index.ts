@@ -832,6 +832,16 @@ function isFinancialSmsOrSpend(text: string): boolean {
     return false;
   }
 
+  // 3. Filter out Stock Exchange & Depository informational notifications (NSE, BSE, CDSL, NSDL trade/turnover alerts)
+  if (
+    /\b(?:traded value|turnover of|capital market segment|derivatives segment|equity segment)\b/i.test(trimmed) ||
+    /\b(?:national stock exchange|nsetra|bseltd|nseipo|nsewel|bse limited)\b/i.test(trimmed) ||
+    /\b(?:bo id|e-dis facility|edis transaction|cdsl|nsdl|demat)\b/i.test(trimmed) ||
+    /\b(?:check your registered email.*contact broker)\b/i.test(trimmed)
+  ) {
+    return false;
+  }
+
   const hasMoney = /(?:(INR|RS\.?|₹|\$|€|£)\s*[0-9]|[0-9]+\s*(?:inr|rs|usd|\$))/i.test(trimmed);
   if (!hasMoney) return false;
 
@@ -941,8 +951,9 @@ Return ONLY valid JSON without markdown code fences:`,
     /(?:recharge\s+(?:for|of)|top-?up|loaded).*(?:fastag|wallet|amazon\s*pay|payzapp)/i.test(rawText) ||
     /(?:fastag|wallet).*(?:recharge|top-?up|loaded)/i.test(rawText) ||
     /(?:added|loaded)\s+(?:money\s+)?to\s+(?:your\s+)?(?:wallet|fastag|amazon\s*pay|payzapp)/i.test(rawText) ||
-    // Self-transfers
-    /\b(?:transferred to self|transfer to own|sweep-in|sweep-out|self-transfer)\b/i.test(rawText)
+    // Self-transfers & sweeps between user accounts
+    /\b(?:transferred to self|transfer to own|sweep-in|sweep-out|self-transfer|self transfer)\b/i.test(rawText) ||
+    /\b(?:muralikris|muralikrishnad|murali krishna)\b/i.test(rawText)
   );
 
   // Check if this is a transfer to a beneficiary/payee (always a DEBIT for the user)
@@ -1019,9 +1030,15 @@ Return ONLY valid JSON without markdown code fences:`,
   }
 
   const defaultEntity = txType === 'CREDIT' ? 'General Income' : (txType === 'TRANSFER' ? 'Transfer / Card Bill' : 'General Expense');
-  const entity = (parsed?.entity_person && typeof parsed.entity_person === 'string' && parsed.entity_person !== 'General Expense' && parsed.entity_person.trim().length > 0)
+  let entity = (parsed?.entity_person && typeof parsed.entity_person === 'string' && parsed.entity_person !== 'General Expense' && parsed.entity_person.trim().length > 0)
     ? parsed.entity_person.trim()
     : (regexEntity !== 'General Expense' ? regexEntity : defaultEntity);
+
+  if (txType === 'TRANSFER') {
+    if (/\b(?:muralikris|muralikrishnad|murali krishna)\b/i.test(rawText) || /\b(?:self[- ]transfer|transfer to own)\b/i.test(rawText)) {
+      entity = 'Self Transfer (Account to Account)';
+    }
+  }
 
   let currency = (parsed?.currency || regexResult.currency || 'INR').toUpperCase();
   if (currency === 'RS' || currency === 'RS.') currency = 'INR';
@@ -1035,6 +1052,26 @@ Return ONLY valid JSON without markdown code fences:`,
     : (smsDate || todayStr);
 
   const notes = parsed?.notes || regexNotes || rawText;
+
+  // Deduplication: If this is an internal transfer leg and the other leg was already logged (same IMPS/UPI ref within 2 days), skip duplicate row
+  const refMatch = rawText.match(/\b(?:IMPS\s*Ref#?|UPI\s*Ref(?:\s*No)?|Ref\s*No|Txn\s*ID)[:\s]*([0-9]{6,16})\b/i);
+  if (txType === 'TRANSFER' && refMatch) {
+    const refId = refMatch[1];
+    const existing = await env.DB.prepare(`
+      SELECT id, tx_type, entity_person, amount, currency, transaction_date, account, balance, notes 
+      FROM transactions 
+      WHERE tx_type = 'TRANSFER' AND notes LIKE ? AND transaction_date >= date('now', '-2 days')
+      LIMIT 1
+    `).bind(`%${refId}%`).first();
+
+    if (existing) {
+      console.log(`Matching transfer leg already recorded for ref ${refId} (Tx ID: ${existing.id}). Skipping duplicate insertion.`);
+      return {
+        success: true,
+        tx: existing,
+      };
+    }
+  }
 
   const stmt = env.DB.prepare(`
     INSERT INTO transactions (tx_type, entity_person, amount, currency, transaction_date, account, balance, notes, username)
