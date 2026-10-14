@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS personal_events (
     details TEXT,
     username TEXT NOT NULL DEFAULT 'default_user',
     is_secure INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'PENDING', -- 'PENDING', 'PAID', 'COMPLETED', or 'ACTIVE'
+    matched_tx_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
     source_document_id INTEGER REFERENCES documents(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

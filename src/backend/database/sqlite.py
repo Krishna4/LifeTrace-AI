@@ -47,6 +47,10 @@ def _ensure_columns_exist(conn: sqlite3.Connection) -> None:
         cursor.execute("ALTER TABLE personal_events ADD COLUMN username TEXT NOT NULL DEFAULT 'default_user'")
     if "is_secure" not in ev_cols:
         cursor.execute("ALTER TABLE personal_events ADD COLUMN is_secure INTEGER NOT NULL DEFAULT 0")
+    if "status" not in ev_cols:
+        cursor.execute("ALTER TABLE personal_events ADD COLUMN status TEXT NOT NULL DEFAULT 'PENDING'")
+    if "matched_tx_id" not in ev_cols:
+        cursor.execute("ALTER TABLE personal_events ADD COLUMN matched_tx_id INTEGER DEFAULT NULL")
 
 
 def _run_init(conn: sqlite3.Connection) -> None:
@@ -101,6 +105,8 @@ def _run_init(conn: sqlite3.Connection) -> None:
             details TEXT,
             username TEXT NOT NULL DEFAULT 'default_user',
             is_secure INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'PENDING',
+            matched_tx_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
             source_document_id INTEGER REFERENCES documents(id) ON DELETE SET NULL,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
@@ -477,8 +483,8 @@ def create_personal_event(
         cursor = conn.cursor()
         cursor.execute(
             """
-            INSERT INTO personal_events (title, category, event_date, location, entity_person, details, username, is_secure, source_document_id, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO personal_events (title, category, event_date, location, entity_person, details, username, is_secure, status, matched_tx_id, source_document_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ev.title,
@@ -489,6 +495,8 @@ def create_personal_event(
                 ev.details,
                 ev.username or "default_user",
                 1 if ev.is_secure else 0,
+                ev.status or "PENDING",
+                ev.matched_tx_id,
                 ev.source_document_id,
                 now_str,
             ),
@@ -506,6 +514,7 @@ def get_personal_events(
     event_date: Optional[Any] = None,
     date_from: Optional[Any] = None,
     date_to: Optional[Any] = None,
+    status: Optional[str] = None,
     username: Optional[str] = None,
     include_secure: bool = True,
     limit: int = 50,
@@ -540,6 +549,9 @@ def get_personal_events(
             d_to_str = date_to.isoformat() if hasattr(date_to, "isoformat") else str(date_to)
             conditions.append("event_date <= ?")
             params.append(d_to_str)
+        if status:
+            conditions.append("status = ?")
+            params.append(status.upper())
         if query_text and query_text.strip():
             qt = query_text.strip().lower()
             conditions.append("(LOWER(title) LIKE ? OR LOWER(details) LIKE ? OR LOWER(location) LIKE ? OR LOWER(entity_person) LIKE ?)")
@@ -561,6 +573,34 @@ def delete_personal_event(event_id: int, db_path: str = DEFAULT_DB_PATH) -> bool
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
         cursor.execute("DELETE FROM personal_events WHERE id = ?", (event_id,))
+        return cursor.rowcount > 0
+
+
+def update_personal_event_status(
+    event_id: int,
+    status: str,
+    matched_tx_id: Optional[int] = None,
+    db_path: str = DEFAULT_DB_PATH,
+) -> bool:
+    with get_db_connection(db_path) as conn:
+        cursor = conn.cursor()
+        if matched_tx_id is not None:
+            cursor.execute(
+                "UPDATE personal_events SET status = ?, matched_tx_id = ? WHERE id = ?",
+                (status.upper(), matched_tx_id, event_id),
+            )
+        else:
+            cursor.execute(
+                "UPDATE personal_events SET status = ? WHERE id = ?",
+                (status.upper(), event_id),
+            )
+        return cursor.rowcount > 0
+
+
+def delete_transaction(tx_id: int, db_path: str = DEFAULT_DB_PATH) -> bool:
+    with get_db_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
         return cursor.rowcount > 0
 
 
@@ -622,6 +662,8 @@ def _row_to_event_response(row: sqlite3.Row) -> PersonalEventResponse:
         details=row_dict.get("details"),
         username=row_dict.get("username", "default_user"),
         is_secure=bool(row_dict.get("is_secure", 0)),
+        status=row_dict.get("status", "PENDING"),
+        matched_tx_id=row_dict.get("matched_tx_id"),
         source_document_id=row_dict.get("source_document_id"),
         created_at=created,
     )

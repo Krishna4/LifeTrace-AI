@@ -101,3 +101,135 @@ def test_handle_telegram_webhook_commands(mock_send):
     res_chan = handle_telegram_update(update_channel, default_user="test_user")
     assert res_chan is not None
     assert res_chan["action"] == "today"
+
+
+@patch("src.backend.services.telegram_service.delete_personal_event")
+@patch("src.backend.services.telegram_service.send_telegram_message")
+def test_handle_telegram_deletion_natural_language(mock_send, mock_del_ev):
+    mock_send.return_value = {"success": True}
+    mock_del_ev.return_value = True
+
+    # Natural language with mobile autocorrect "I'd"
+    update_nl = {
+        "message": {
+            "chat": {"id": 12345},
+            "text": "delete event I'd 8 and 7",
+            "from": {"first_name": "User"},
+        }
+    }
+    res = handle_telegram_update(update_nl, default_user="test_user")
+    assert res is not None
+    assert res["action"] == "delete"
+    assert res["target"] == "event"
+    assert res["deleted_ids"] == [8, 7]
+    assert mock_del_ev.call_count == 2
+
+
+@patch("src.backend.services.telegram_service.delete_transaction")
+@patch("src.backend.services.telegram_service.send_telegram_message")
+def test_handle_telegram_expense_deletion(mock_send, mock_del_tx):
+    mock_send.return_value = {"success": True}
+    mock_del_tx.return_value = True
+
+    # Slash command with multiple IDs
+    update_cmd = {
+        "message": {
+            "chat": {"id": 12345},
+            "text": "/delete_expense 2 and 3",
+            "from": {"first_name": "User"},
+        }
+    }
+    res = handle_telegram_update(update_cmd, default_user="test_user")
+    assert res is not None
+    assert res["action"] == "delete"
+    assert res["target"] == "transaction"
+    assert mock_del_tx.call_count == 2
+
+
+@patch("src.backend.services.telegram_service.get_personal_events")
+@patch("src.backend.services.telegram_service.delete_personal_event")
+@patch("src.backend.services.telegram_service.send_telegram_message")
+def test_handle_telegram_delete_by_description(mock_send, mock_del_ev, mock_get_ev):
+    mock_send.return_value = {"success": True}
+    mock_del_ev.return_value = True
+
+    mock_ev = MagicMock()
+    mock_ev.id = 42
+    mock_ev.title = "Dentist Appointment"
+    mock_ev.category = "HEALTH"
+    mock_ev.event_date = date.today()
+    mock_ev.details = "Teeth cleaning"
+    mock_ev.entity_person = "Dr. Smith"
+    mock_ev.location = "Clinic"
+    mock_get_ev.return_value = [mock_ev]
+
+    update_desc = {
+        "message": {
+            "chat": {"id": 12345},
+            "text": "delete dentist appointment",
+            "from": {"first_name": "User"},
+        }
+    }
+    res = handle_telegram_update(update_desc, default_user="test_user")
+    assert res is not None
+    assert res["action"] == "delete"
+    assert res["target"] == "event"
+    assert res["deleted_ids"] == [42]
+    mock_del_ev.assert_called_once_with(42)
+
+
+def test_reconcile_transaction_with_events(tmp_path):
+    from src.backend.services.telegram_service import reconcile_transaction_with_events
+    from src.backend.database.sqlite import get_personal_events
+
+    test_db = str(tmp_path / "test_reconcile.db")
+    init_db(test_db)
+
+    # 1. Create a pending bill reminder
+    ev = PersonalEventCreate(
+        title="Axis Bank Credit Card Bill Due",
+        category="REMINDER",
+        event_date=date(2026, 10, 15),
+        entity_person="Axis Bank",
+        details="Amount Due: ₹4,599.50",
+        username="test_user",
+        status="PENDING",
+    )
+    created = create_personal_event(ev, db_path=test_db)
+    assert created.status == "PENDING"
+
+    # 2. Simulate debit transaction matching the bill
+    rec_res = reconcile_transaction_with_events(
+        tx_id=999,
+        tx_type="TRANSFER",
+        entity_person="Axis Bank",
+        amount=4599.50,
+        currency="INR",
+        username="test_user",
+        db_path=test_db,
+    )
+    assert rec_res["matched"] is True
+    assert rec_res["reminder_id"] == created.id
+
+    # 3. Verify event is now marked PAID with matched_tx_id
+    updated_events = get_personal_events(username="test_user", db_path=test_db)
+    matched = next(e for e in updated_events if e.id == created.id)
+    assert matched.status == "PAID"
+    assert matched.matched_tx_id == 999
+
+
+@patch("src.backend.services.telegram_service.send_telegram_message")
+def test_handle_telegram_bills_command(mock_send):
+    mock_send.return_value = {"success": True}
+
+    update_bills = {
+        "message": {
+            "chat": {"id": 12345},
+            "text": "/bills",
+            "from": {"first_name": "Alice"},
+        }
+    }
+    res = handle_telegram_update(update_bills, default_user="test_user")
+    assert res is not None
+    assert res["action"] == "bills"
+

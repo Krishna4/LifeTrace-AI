@@ -36,6 +36,8 @@ class PersonalEventBase(BaseModel):
     details: Optional[str] = Field(default=None, description="Detailed notes or description")
     username: str = Field(default="default_user", description="Owner username for multi-user isolation")
     is_secure: bool = Field(default=False, description="Confidential / secure flag")
+    status: str = Field(default="PENDING", description="Status e.g. PENDING, PAID, COMPLETED, ACTIVE")
+    matched_tx_id: Optional[int] = Field(default=None, description="Linked transaction ID if settled")
 
 
 class PersonalEventCreate(PersonalEventBase):

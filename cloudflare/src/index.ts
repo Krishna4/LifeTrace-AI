@@ -212,6 +212,7 @@ interface DailyDigestData {
   yesterdayStr: string;
   yesterdayExpenses: any[];
   todayEvents: any[];
+  autoSettledBills: any[];
   reminders: any[];
   upcomingEvents: any[];
   todayExpenses: any[];
@@ -227,18 +228,22 @@ async function getDailyDigestData(
     { results: todayEvents },
     { results: reminders },
     { results: upcomingEvents },
+    { results: autoSettledBills },
     { results: todayExpenses },
     { results: yesterdayExpenses },
   ] = await Promise.all([
-    // 1. Events on target date
+    // 1. Events on target date (excluding settled/paid ones)
     env.DB.prepare(
-      'SELECT * FROM personal_events WHERE username = ? AND event_date = ? ORDER BY id ASC'
+      `SELECT * FROM personal_events 
+       WHERE username = ? AND event_date = ? AND (status != 'PAID' OR status IS NULL)
+       ORDER BY id ASC`
     ).bind(username, targetDate).all(),
 
-    // 2. Active reminders (daily habits / persistent reminders)
+    // 2. Active reminders (daily habits / persistent reminders / upcoming bills)
     env.DB.prepare(
       `SELECT * FROM personal_events 
        WHERE username = ? 
+         AND (status IN ('PENDING', 'ACTIVE') OR status IS NULL)
          AND (
            category = 'REMINDER' 
            OR LOWER(title) LIKE '%remind%' 
@@ -252,38 +257,65 @@ async function getDailyDigestData(
            OR LOWER(details) LIKE '%recurring%'
            OR LOWER(details) LIKE '%repeat%'
          )
-         AND event_date <= ?
+         AND (
+           event_date >= ?
+           OR event_date IS NULL
+           OR LOWER(title) LIKE '%daily%' 
+           OR LOWER(title) LIKE '%everyday%' 
+           OR LOWER(title) LIKE '%every day%'
+           OR LOWER(details) LIKE '%daily%' 
+           OR LOWER(details) LIKE '%everyday%' 
+           OR LOWER(details) LIKE '%every day%'
+           OR LOWER(details) LIKE '%recurring%'
+           OR LOWER(details) LIKE '%repeat%'
+         )
        ORDER BY id DESC LIMIT 10`
     ).bind(username, targetDate).all(),
 
-    // 3. Upcoming events & bill deadlines in next 5 days
+    // 3. Upcoming events & bill deadlines in next 5 days (excluding paid/settled)
     env.DB.prepare(
       `SELECT * FROM personal_events 
        WHERE username = ? 
+         AND (status IN ('PENDING', 'ACTIVE') OR status IS NULL)
          AND event_date > ? 
          AND event_date <= date(?, '+5 days') 
        ORDER BY event_date ASC, id ASC LIMIT 8`
     ).bind(username, targetDate, targetDate).all(),
 
-    // 4. Transactions for target date (today)
+    // 4. Recently auto-settled bills (matched to a transaction yesterday or today)
+    env.DB.prepare(
+      `SELECT e.id, e.title, e.event_date, e.entity_person, e.details, t.amount, t.currency, t.transaction_date, t.id as tx_id
+       FROM personal_events e
+       JOIN transactions t ON e.matched_tx_id = t.id
+       WHERE e.username = ?
+         AND e.status = 'PAID'
+         AND (t.transaction_date = ? OR t.transaction_date = ?)
+       ORDER BY t.transaction_date DESC, e.id DESC LIMIT 5`
+    ).bind(username, yesterdayStr, targetDate).all(),
+
+    // 5. Transactions for target date (today)
     env.DB.prepare(
       'SELECT * FROM transactions WHERE username = ? AND transaction_date = ? ORDER BY id ASC'
     ).bind(username, targetDate).all(),
 
-    // 5. Transactions for yesterday (for morning financial recap)
+    // 6. Transactions for yesterday (for morning financial recap)
     env.DB.prepare(
       'SELECT * FROM transactions WHERE username = ? AND transaction_date = ? ORDER BY id ASC'
     ).bind(username, yesterdayStr).all(),
   ]);
 
-  // Deduplicate: Don't repeat today's events in active reminders
+  // Deduplicate: Don't repeat today's events or upcoming events in active reminders
   const todayIds = new Set((todayEvents || []).map((e: any) => e.id));
-  const filteredReminders = (reminders || []).filter((r: any) => !todayIds.has(r.id));
+  const upcomingIds = new Set((upcomingEvents || []).map((e: any) => e.id));
+  const filteredReminders = (reminders || []).filter(
+    (r: any) => !todayIds.has(r.id) && !upcomingIds.has(r.id)
+  );
 
   return {
     yesterdayStr,
     yesterdayExpenses: yesterdayExpenses || [],
     todayEvents: todayEvents || [],
+    autoSettledBills: autoSettledBills || [],
     reminders: filteredReminders,
     upcomingEvents: upcomingEvents || [],
     todayExpenses: todayExpenses || [],
@@ -296,9 +328,9 @@ function formatEventsForDigest(
   data: DailyDigestData
 ): string {
   const symbolMap: Record<string, string> = { USD: '$', INR: '₹', EUR: '€', GBP: '£' };
-  const { yesterdayStr, yesterdayExpenses, todayEvents, reminders, upcomingEvents, todayExpenses } = data;
+  const { yesterdayStr, yesterdayExpenses, todayEvents, autoSettledBills, reminders, upcomingEvents, todayExpenses } = data;
 
-  const totalItems = yesterdayExpenses.length + todayEvents.length + reminders.length + upcomingEvents.length + todayExpenses.length;
+  const totalItems = yesterdayExpenses.length + todayEvents.length + (autoSettledBills?.length || 0) + reminders.length + upcomingEvents.length + todayExpenses.length;
 
   if (totalItems === 0) {
     return (
@@ -383,7 +415,17 @@ function formatEventsForDigest(
     output += `🔔 *Today's Schedule (${todayEvents.length}):*\n${blocks.join('\n\n')}\n\n`;
   }
 
-  // 3. Active Reminders & Daily Habits
+  // 3. Auto-Settled Bills & Reconciled Reminders
+  if (autoSettledBills && autoSettledBills.length > 0) {
+    const settledLines = autoSettledBills.map((b: any) => {
+      const sym = symbolMap[b.currency] || `${b.currency} `;
+      const amt = Number(b.amount) || 0;
+      return `• 💳 *${b.title}* — ${sym}${formatAmount(amt, b.currency)} paid on \`${b.transaction_date}\` _(Tx: #${b.tx_id})_`;
+    });
+    output += `🎯 *Auto-Settled Bills (${autoSettledBills.length}):*\n${settledLines.join('\n')}\n\n`;
+  }
+
+  // 4. Active Reminders & Daily Habits
   if (reminders.length > 0) {
     const remBlocks = reminders.map((r) => {
       let line = `• (ID: \`#${r.id}\`) ⏰ *${r.title}*`;
@@ -527,13 +569,17 @@ Rules:
     const location = item.location || null;
     const entityPerson = item.entity_person || null;
     const details = item.details || null;
+    const isDailyHabit = /daily|everyday|every day|recurring|repeat/i.test(title) ||
+      /daily|everyday|every day|recurring|repeat/i.test(details || '') ||
+      /daily|everyday|every day|recurring|repeat/i.test(rawText);
+    const status = isDailyHabit ? 'ACTIVE' : 'PENDING';
 
     try {
       const stmt = env.DB.prepare(`
-        INSERT INTO personal_events (title, category, event_date, location, entity_person, details, username)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO personal_events (title, category, event_date, location, entity_person, details, username, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      const res = await stmt.bind(title, category, eventDate, location, entityPerson, details, username).run();
+      const res = await stmt.bind(title, category, eventDate, location, entityPerson, details, username, status).run();
       const eventId = res.meta.last_row_id;
 
       // Embed and index into Vectorize
@@ -701,7 +747,7 @@ async function extractAndLogBillReminder(
   env: Env,
   rawText: string,
   username: string
-): Promise<{ success: boolean; event: any }> {
+): Promise<{ success: boolean; event: any; autoSettled?: boolean; matchedTx?: any }> {
   const todayStr = getTodayDateStr(env.USER_TIMEZONE);
   let parsed: any = null;
 
@@ -772,13 +818,51 @@ Return ONLY valid JSON without markdown code fences:`,
     details += ` | Ref: ${parsed.account_identifier}`;
   }
 
-  // Insert into personal_events with category = 'REMINDER'
+  // Insert into personal_events with category = 'REMINDER' and status = 'PENDING'
   const stmt = env.DB.prepare(`
-    INSERT INTO personal_events (title, category, event_date, location, entity_person, details, username)
-    VALUES (?, 'REMINDER', ?, ?, ?, ?, ?)
+    INSERT INTO personal_events (title, category, event_date, location, entity_person, details, username, status)
+    VALUES (?, 'REMINDER', ?, ?, ?, ?, ?, 'PENDING')
   `);
   const res = await stmt.bind(title, dueDate, parsed?.account_identifier || null, biller, details, username).run();
   const eventId = res.meta.last_row_id;
+
+  // Automated Analysis: Check if a payment for this bill was ALREADY recorded recently (last 7 days)
+  let alreadyPaidTx: any = null;
+  if (amountDue > 0) {
+    try {
+      const { results: recentTxs } = await env.DB.prepare(`
+        SELECT id, tx_type, entity_person, amount, currency, transaction_date, notes
+        FROM transactions
+        WHERE username = ? AND tx_type IN ('DEBIT', 'TRANSFER')
+          AND transaction_date >= date(?, '-7 days')
+        ORDER BY id DESC LIMIT 20
+      `).bind(username, todayStr).all();
+
+      const txs = (recentTxs || []) as any[];
+      const billerLower = biller.toLowerCase();
+      for (const t of txs) {
+        const tEntity = (t.entity_person || '').toLowerCase();
+        const tNotes = (t.notes || '').toLowerCase();
+        const tAmt = Number(t.amount) || 0;
+        const isEntityMatch = billerLower.includes(tEntity) || tEntity.includes(billerLower) || tNotes.includes(billerLower);
+        const isAmtMatch = Math.abs(tAmt - amountDue) < 1;
+        if (isEntityMatch && isAmtMatch) {
+          alreadyPaidTx = t;
+          break;
+        }
+      }
+      if (alreadyPaidTx) {
+        await env.DB.prepare(`
+          UPDATE personal_events
+          SET status = 'PAID', matched_tx_id = ?
+          WHERE id = ?
+        `).bind(alreadyPaidTx.id, eventId).run();
+        console.log(`Auto-reconciled bill reminder #${eventId} with pre-existing transaction #${alreadyPaidTx.id}`);
+      }
+    } catch (e) {
+      console.warn('Error checking recent txs for bill reminder:', e);
+    }
+  }
 
   // Index in Vectorize
   try {
@@ -815,7 +899,11 @@ Return ONLY valid JSON without markdown code fences:`,
       details,
       amount: amountDue,
       currency,
+      status: alreadyPaidTx ? 'PAID' : 'PENDING',
+      matched_tx_id: alreadyPaidTx ? alreadyPaidTx.id : null,
     },
+    autoSettled: !!alreadyPaidTx,
+    matchedTx: alreadyPaidTx,
   };
 }
 
@@ -850,11 +938,124 @@ function isFinancialSmsOrSpend(text: string): boolean {
   return !isUserQuery;
 }
 
+interface ReconciliationResult {
+  matched: boolean;
+  reminderId?: number;
+  reminderTitle?: string;
+  matchedAmount?: number;
+}
+
+async function reconcileTransactionWithReminders(
+  env: Env,
+  username: string,
+  tx: {
+    id: number;
+    tx_type: string;
+    entity_person: string;
+    amount: number;
+    currency: string;
+    transaction_date: string;
+    notes?: string;
+  }
+): Promise<ReconciliationResult> {
+  // Only DEBIT and TRANSFER transactions can pay bills
+  if (tx.tx_type === 'CREDIT' || !tx.amount || tx.amount <= 0) {
+    return { matched: false };
+  }
+
+  // Find pending or overdue bill reminders
+  const { results } = await env.DB.prepare(`
+    SELECT id, title, category, event_date, entity_person, details, status
+    FROM personal_events
+    WHERE username = ?
+      AND (status IN ('PENDING', 'OVERDUE') OR status IS NULL)
+      AND (
+        category = 'REMINDER'
+        OR LOWER(title) LIKE '%bill%'
+        OR LOWER(title) LIKE '%due%'
+        OR LOWER(title) LIKE '%emi%'
+        OR LOWER(title) LIKE '%loan%'
+        OR LOWER(title) LIKE '%card%'
+        OR LOWER(title) LIKE '%insurance%'
+        OR LOWER(details) LIKE '%due%'
+        OR LOWER(details) LIKE '%bill%'
+        OR LOWER(details) LIKE '%amount due%'
+      )
+  `).bind(username).all();
+
+  const pendingList = (results || []) as any[];
+  if (!pendingList.length) return { matched: false };
+
+  const txEntity = (tx.entity_person || '').toLowerCase();
+  const txNotes = (tx.notes || '').toLowerCase();
+  const txAmt = Number(tx.amount) || 0;
+
+  // Stop words to ignore when comparing entity names
+  const stopWords = new Set(['bank', 'pvt', 'ltd', 'card', 'in', 'pay', 'the', 'bill', 'payment', 'transfer', 'account', 'self']);
+  const txTokens = `${txEntity} ${txNotes}`
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(t => t.length > 2 && !stopWords.has(t));
+
+  let bestMatch: any = null;
+  let bestScore = 0;
+
+  for (const rem of pendingList) {
+    let score = 0;
+    const remTitle = (rem.title || '').toLowerCase();
+    const remEntity = (rem.entity_person || '').toLowerCase();
+    const remDetails = (rem.details || '').toLowerCase();
+    const remFull = `${remTitle} ${remEntity} ${remDetails}`;
+
+    // 1. Entity / Keyword matching
+    const matchingTokens = txTokens.filter(token => remFull.includes(token));
+    if (matchingTokens.length > 0) {
+      score += 40 * matchingTokens.length;
+    }
+
+    // 2. Amount matching
+    const amtMatches = remFull.match(/[\d,]+(?:\.\d+)?/g) || [];
+    const numbers = amtMatches.map(str => parseFloat(str.replace(/,/g, ''))).filter(n => !isNaN(n) && n > 0);
+
+    const exactMatch = numbers.some(n => Math.abs(n - txAmt) < 0.5);
+    const closeMatch = numbers.some(n => Math.abs(n - txAmt) <= Math.max(1, txAmt * 0.05));
+
+    if (exactMatch) {
+      score += 100;
+    } else if (closeMatch) {
+      score += 60;
+    }
+
+    if (score >= 100 && score > bestScore) {
+      bestScore = score;
+      bestMatch = rem;
+    }
+  }
+
+  if (bestMatch) {
+    await env.DB.prepare(`
+      UPDATE personal_events
+      SET status = 'PAID', matched_tx_id = ?
+      WHERE id = ? AND username = ?
+    `).bind(tx.id, bestMatch.id, username).run();
+
+    console.log(`Auto-reconciled bill reminder #${bestMatch.id} ("${bestMatch.title}") with Tx #${tx.id} (${tx.entity_person} ${tx.amount})`);
+    return {
+      matched: true,
+      reminderId: bestMatch.id,
+      reminderTitle: bestMatch.title,
+      matchedAmount: txAmt,
+    };
+  }
+
+  return { matched: false };
+}
+
 async function extractAndLogExpense(
   env: Env,
   rawText: string,
   username: string
-): Promise<{ success: boolean; tx: any }> {
+): Promise<{ success: boolean; tx: any; reconciliation?: ReconciliationResult }> {
   const todayStr = getTodayDateStr(env.USER_TIMEZONE);
   let parsed: any = null;
 
@@ -1108,10 +1309,304 @@ Return ONLY valid JSON without markdown code fences:`,
     console.warn('Vectorize transaction index warning on Telegram log:', err);
   }
 
+  // Automated Analysis: Reconcile new debit/transfer against any pending bill reminders
+  let reconciliation: ReconciliationResult = { matched: false };
+  try {
+    reconciliation = await reconcileTransactionWithReminders(env, username, {
+      id: txId,
+      tx_type: txType,
+      entity_person: entity,
+      amount: finalAmount,
+      currency,
+      transaction_date: txDate,
+      notes,
+    });
+  } catch (reconErr) {
+    console.warn('Auto-reconciliation error:', reconErr);
+  }
+
   return {
     success: true,
     tx: { id: txId, tx_type: txType, entity_person: entity, amount: finalAmount, currency, transaction_date: txDate, account, balance, notes },
+    reconciliation,
   };
+}
+
+// --- Deletion & Removal Management Helpers ---
+
+function parseTargetIds(text: string): number[] {
+  // Normalize mobile keyboard autocorrects: "i'd", "I'd", "id's", "ids", "ID's" -> "id"
+  const normalized = text.replace(/\b(i['’]d|id['’]s|ids)\b/gi, 'id');
+  // Strip ISO dates (YYYY-MM-DD) so dates aren't mistaken as IDs
+  const withoutDates = normalized.replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ');
+  const numberTokens = withoutDates.match(/\b\d+\b/g);
+  const matches: number[] = [];
+  if (numberTokens) {
+    for (const numStr of numberTokens) {
+      const n = parseInt(numStr, 10);
+      if (!isNaN(n) && n > 0 && n < 10000000) {
+        if (!matches.includes(n)) matches.push(n);
+      }
+    }
+  }
+  return matches;
+}
+
+function isDeleteRequest(text: string): boolean {
+  const t = text.trim();
+  if (/^\/(delete|delete_event|delete_expense|delete_tx|delete_transaction|remove|remove_event|remove_expense)\b/i.test(t)) {
+    return true;
+  }
+  if (/^(yes\s+delete|confirm\s+delete|please\s+delete|delete\s+them|delete\s+it|delete\s+both|yes\s+remove)\b/i.test(t)) {
+    return true;
+  }
+  const hasVerb = /\b(delete|remove|erase|discard|cancel)\b/i.test(t);
+  const hasTarget = /\b(event|events|reminder|reminders|meeting|meetings|expense|expenses|transaction|transactions|tx|txs|spend|bill|entry|entries|item|items|record|records)\b/i.test(t) ||
+                    /\b(i['’]d|id['’]s|ids|id|#\d+)\b/i.test(t) ||
+                    /\b(last|latest|recent)\b/i.test(t);
+  return hasVerb && hasTarget;
+}
+
+async function handleDeleteRequest(
+  env: Env,
+  text: string,
+  username: string,
+  chatId?: string,
+  explicitType?: 'EVENT' | 'TRANSACTION'
+): Promise<string> {
+  const qLower = text.toLowerCase();
+
+  // 1. Determine entity type
+  let isExpense = explicitType === 'TRANSACTION';
+  if (!explicitType) {
+    if (/\b(expense|expenses|transaction|transactions|tx|txs|spend|spending|bill|payment)\b/i.test(qLower)) {
+      isExpense = true;
+    } else if (/\b(event|events|reminder|reminders|meeting|meetings|note|notes|agenda)\b/i.test(qLower)) {
+      isExpense = false;
+    } else {
+      isExpense = false;
+    }
+  }
+
+  // 2. Handle "delete last / latest" entry
+  const isLatest = /\b(last|latest|recent|most recent)\b/i.test(qLower);
+  if (isLatest) {
+    if (isExpense) {
+      const { results } = await env.DB.prepare(
+        'SELECT id, entity_person, amount, currency, transaction_date FROM transactions WHERE username = ? ORDER BY id DESC LIMIT 1'
+      ).bind(username).all();
+      const lastTx = (results && results[0]) as any;
+      if (!lastTx) {
+        return 'ℹ️ No transactions found to delete in your records.';
+      }
+      await env.DB.prepare('DELETE FROM transactions WHERE id = ? AND username = ?').bind(lastTx.id, username).run();
+      try {
+        await env.VECTORIZE.deleteByIds([`tx-${lastTx.id}`]);
+      } catch {}
+      const symbolMap: Record<string, string> = { USD: '$', INR: '₹', EUR: '€', GBP: '£' };
+      const sym = symbolMap[lastTx.currency] || `${lastTx.currency} `;
+      return `🗑️ *Deleted latest transaction (#${lastTx.id}):*\n• *${lastTx.entity_person}:* ${sym}${formatAmount(lastTx.amount, lastTx.currency)} on \`${lastTx.transaction_date}\``;
+    } else {
+      const { results } = await env.DB.prepare(
+        'SELECT id, title, category, event_date FROM personal_events WHERE username = ? ORDER BY id DESC LIMIT 1'
+      ).bind(username).all();
+      const lastEv = (results && results[0]) as any;
+      if (!lastEv) {
+        return 'ℹ️ No events found to delete in your ledger.';
+      }
+      await env.DB.prepare('DELETE FROM personal_events WHERE id = ? AND username = ?').bind(lastEv.id, username).run();
+      try {
+        await env.VECTORIZE.deleteByIds([`event-${lastEv.id}`]);
+      } catch {}
+      return `🗑️ *Deleted latest event (#${lastEv.id}):*\n• *[${lastEv.category}]* ${lastEv.title} (\`${lastEv.event_date}\`)`;
+    }
+  }
+
+  // 3. Extract IDs directly from text
+  let ids = parseTargetIds(text);
+
+  // 4. If no IDs in text, inspect conversation history for follow-up confirmation (e.g. "yes delete events")
+  if (ids.length === 0 && chatId) {
+    try {
+      const { results: hist } = await env.DB.prepare(
+        'SELECT content FROM conversation_history WHERE chat_id = ? ORDER BY id DESC LIMIT 4'
+      ).bind(chatId).all();
+      if (hist && hist.length > 0) {
+        for (const row of hist as any[]) {
+          const histIds = parseTargetIds(row.content || '');
+          if (histIds.length > 0) {
+            ids = histIds;
+            break;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('Failed to inspect conversation history for delete IDs:', err);
+    }
+  }
+
+  // 5. If no IDs found, search for matching records by title / description / entity
+  const searchPhrase = text
+    .replace(/^\/(?:delete|delete_event|delete_expense|delete_tx|delete_transaction|remove|remove_event|remove_expense)\b/i, '')
+    .replace(/\b(?:delete|remove|erase|cancel|discard|please|can you|my|the|event|events|expense|expenses|transaction|transactions)\b/gi, ' ')
+    .trim()
+    .replace(/\s+/g, ' ');
+
+  if (ids.length === 0 && searchPhrase.length >= 2) {
+    if (isExpense) {
+      const { results } = await env.DB.prepare(
+        `SELECT id, entity_person, amount, currency, transaction_date, notes FROM transactions 
+         WHERE username = ? AND (LOWER(entity_person) LIKE ? OR LOWER(notes) LIKE ?) 
+         ORDER BY transaction_date DESC, id DESC LIMIT 5`
+      ).bind(username, `%${searchPhrase.toLowerCase()}%`, `%${searchPhrase.toLowerCase()}%`).all();
+      const matches = (results || []) as any[];
+
+      if (matches.length === 1) {
+        const t = matches[0];
+        await env.DB.prepare('DELETE FROM transactions WHERE id = ? AND username = ?').bind(t.id, username).run();
+        try { await env.VECTORIZE.deleteByIds([`tx-${t.id}`]); } catch {}
+        const symbolMap: Record<string, string> = { USD: '$', INR: '₹', EUR: '€', GBP: '£' };
+        const sym = symbolMap[t.currency] || `${t.currency} `;
+        return `🗑️ *Found and deleted matching transaction (#${t.id}):*\n• *${t.entity_person}:* ${sym}${formatAmount(t.amount, t.currency)} on \`${t.transaction_date}\`${t.notes ? `\n• Notes: _${t.notes}_` : ''}`;
+      } else if (matches.length > 1) {
+        const symbolMap: Record<string, string> = { USD: '$', INR: '₹', EUR: '€', GBP: '£' };
+        const lines = matches.map(t => {
+          const sym = symbolMap[t.currency] || `${t.currency} `;
+          return `• (ID: \`#${t.id}\`) *${t.entity_person}:* ${sym}${formatAmount(t.amount, t.currency)} on \`${t.transaction_date}\``;
+        });
+        return `🔍 *Found ${matches.length} matching transactions for "${searchPhrase}":*\n\n${lines.join('\n')}\n\n_Please specify which one to delete with \`/delete_expense <id>\` (e.g. \`/delete_expense ${matches[0].id}\`)._`;
+      }
+    } else {
+      const { results } = await env.DB.prepare(
+        `SELECT id, title, category, event_date, location, entity_person, details FROM personal_events 
+         WHERE username = ? AND (LOWER(title) LIKE ? OR LOWER(details) LIKE ? OR LOWER(entity_person) LIKE ? OR LOWER(location) LIKE ?) 
+         ORDER BY event_date DESC, id DESC LIMIT 5`
+      ).bind(username, `%${searchPhrase.toLowerCase()}%`, `%${searchPhrase.toLowerCase()}%`, `%${searchPhrase.toLowerCase()}%`, `%${searchPhrase.toLowerCase()}%`).all();
+      const matches = (results || []) as any[];
+
+      if (matches.length === 1) {
+        const e = matches[0];
+        await env.DB.prepare('DELETE FROM personal_events WHERE id = ? AND username = ?').bind(e.id, username).run();
+        try { await env.VECTORIZE.deleteByIds([`event-${e.id}`]); } catch {}
+        return `🗑️ *Found and deleted matching event (#${e.id}):*\n• *[${e.category}]* ${e.title} (\`${e.event_date}\`)${e.location ? `\n• Location: ${e.location}` : ''}${e.entity_person ? `\n• With: ${e.entity_person}` : ''}`;
+      } else if (matches.length > 1) {
+        const lines = matches.map(e => `• (ID: \`#${e.id}\`) *[${e.category}]* ${e.title} (\`${e.event_date}\`)`);
+        return `🔍 *Found ${matches.length} matching events for "${searchPhrase}":*\n\n${lines.join('\n')}\n\n_Please specify which one to delete with \`/delete <id>\` (e.g. \`/delete ${matches[0].id}\`)._`;
+      }
+    }
+
+    return `ℹ️ *No matching record found for "${searchPhrase}" in your ledger.*\n\n_Tip: Type /events or /expenses to view your entries and IDs._`;
+  }
+
+  // 6. If still no IDs or search phrase found, provide guidance
+  if (ids.length === 0) {
+    if (isExpense) {
+      return (
+        `⚠️ *Please specify which transaction ID or description to delete.*\n\n` +
+        `• Example: \`/delete_expense 2\` or _"delete Starbucks expense"_\n` +
+        `• Say _"delete last expense"_ to remove the latest transaction.\n` +
+        `• Type \`/expenses\` to view your recent transactions and their IDs.`
+      );
+    } else {
+      return (
+        `⚠️ *Please specify which event ID or description to delete.*\n\n` +
+        `• Example: \`/delete 8\` or _"delete meeting with Alex"_\n` +
+        `• Say _"delete last event"_ to remove the latest event.\n` +
+        `• Type \`/events\` or \`/today\` to view your recent event IDs.`
+      );
+    }
+  }
+
+  // 6. Execute Deletion for Transactions
+  if (isExpense) {
+    const placeholders = ids.map(() => '?').join(',');
+    const { results } = await env.DB.prepare(
+      `SELECT id, entity_person, amount, currency, transaction_date FROM transactions WHERE id IN (${placeholders}) AND username = ?`
+    ).bind(...ids, username).all();
+    const found = (results || []) as any[];
+
+    if (found.length > 0) {
+      const foundIds = found.map(t => t.id);
+      const delPlaceholders = foundIds.map(() => '?').join(',');
+      await env.DB.prepare(
+        `DELETE FROM transactions WHERE id IN (${delPlaceholders}) AND username = ?`
+      ).bind(...foundIds, username).run();
+      try {
+        await env.VECTORIZE.deleteByIds(foundIds.map(id => `tx-${id}`));
+      } catch {}
+
+      const symbolMap: Record<string, string> = { USD: '$', INR: '₹', EUR: '€', GBP: '£' };
+      const lines = found.map(t => {
+        const sym = symbolMap[t.currency] || `${t.currency} `;
+        return `• (ID: \`#${t.id}\`) *${t.entity_person}:* ${sym}${formatAmount(t.amount, t.currency)} on \`${t.transaction_date}\``;
+      });
+
+      let reply = `🗑️ *Deleted ${found.length} Transaction${found.length > 1 ? 's' : ''} from your Records:*\n\n${lines.join('\n')}`;
+      const missingIds = ids.filter(id => !foundIds.includes(id));
+      if (missingIds.length > 0) {
+        reply += `\n\n⚠️ _Note: Transaction ID${missingIds.length > 1 ? 's' : ''} ${missingIds.map(id => `#${id}`).join(', ')} were not found._`;
+      }
+      reply += `\n\n_Tip: Type /expenses or /balance to view your updated records._`;
+      return reply;
+    } else {
+      // Check if IDs belong to personal_events instead
+      const { results: evCheck } = await env.DB.prepare(
+        `SELECT id FROM personal_events WHERE id IN (${placeholders}) AND username = ?`
+      ).bind(...ids, username).all();
+      if (evCheck && evCheck.length > 0) {
+        return (
+          `⚠️ *ID${ids.length > 1 ? 's' : ''} ${ids.map(id => `#${id}`).join(', ')} belong to events, not transactions.*\n\n` +
+          `• To delete these events, say _"delete event ${ids.join(' and ')}"_ or use \`/delete ${ids.join(' ')}\`.`
+        );
+      }
+      return (
+        `⚠️ *Transaction ID${ids.length > 1 ? 's' : ''} ${ids.map(id => `#${id}`).join(', ')} not found in your records.*\n\n` +
+        `_Tip: Type \`/expenses\` to check your transaction IDs._`
+      );
+    }
+  }
+
+  // 7. Execute Deletion for Events
+  const placeholders = ids.map(() => '?').join(',');
+  const { results } = await env.DB.prepare(
+    `SELECT id, title, category, event_date FROM personal_events WHERE id IN (${placeholders}) AND username = ?`
+  ).bind(...ids, username).all();
+  const found = (results || []) as any[];
+
+  if (found.length > 0) {
+    const foundIds = found.map(e => e.id);
+    const delPlaceholders = foundIds.map(() => '?').join(',');
+    await env.DB.prepare(
+      `DELETE FROM personal_events WHERE id IN (${delPlaceholders}) AND username = ?`
+    ).bind(...foundIds, username).run();
+    try {
+      await env.VECTORIZE.deleteByIds(foundIds.map(id => `event-${id}`));
+    } catch {}
+
+    const lines = found.map(e => `• (ID: \`#${e.id}\`) *[${e.category}]* ${e.title} (\`${e.event_date}\`)`);
+    let reply = `🗑️ *Deleted ${found.length} Event${found.length > 1 ? 's' : ''} from your Ledger:*\n\n${lines.join('\n')}`;
+    const missingIds = ids.filter(id => !foundIds.includes(id));
+    if (missingIds.length > 0) {
+      reply += `\n\n⚠️ _Note: Event ID${missingIds.length > 1 ? 's' : ''} ${missingIds.map(id => `#${id}`).join(', ')} were not found._`;
+    }
+    reply += `\n\n_Tip: Type /events or /today to view your updated agenda._`;
+    return reply;
+  } else {
+    // Check if IDs belong to transactions instead
+    const { results: txCheck } = await env.DB.prepare(
+      `SELECT id FROM transactions WHERE id IN (${placeholders}) AND username = ?`
+    ).bind(...ids, username).all();
+    if (txCheck && txCheck.length > 0) {
+      return (
+        `⚠️ *ID${ids.length > 1 ? 's' : ''} ${ids.map(id => `#${id}`).join(', ')} belong to transactions, not events.*\n\n` +
+        `• To delete these transactions, say _"delete expense ${ids.join(' and ')}"_ or use \`/delete_expense ${ids.join(' ')}\`.`
+      );
+    }
+    return (
+      `⚠️ *Event ID${ids.length > 1 ? 's' : ''} ${ids.map(id => `#${id}`).join(', ')} not found in your ledger.*\n\n` +
+      `_Tip: Type \`/events\` to list your events and their IDs._`
+    );
+  }
 }
 
 // --- API Routes ---
@@ -1191,7 +1686,7 @@ app.all('/sms/webhook', async (c) => {
   const isBankSms = isFinancialSmsOrSpend(rawText);
 
   if (isBankSms) {
-    const { tx } = await extractAndLogExpense(c.env, rawText, username);
+    const { tx, reconciliation } = await extractAndLogExpense(c.env, rawText, username);
     const symbolMap: Record<string, string> = { USD: '$', INR: '₹', EUR: '€', GBP: '£' };
     const sym = symbolMap[tx.currency] || `${tx.currency} `;
     
@@ -1201,7 +1696,7 @@ app.all('/sms/webhook', async (c) => {
       const typeLabel = isCredit ? '🟢 Income / Credit' : (isTransfer ? '🔄 Transfer / Card Bill Payment' : '🔴 Expense / Debit');
       const partyLabel = isCredit ? 'From / Source' : (isTransfer ? 'Account / Card / Wallet' : 'Item / Vendor');
       const sign = isCredit ? '+' : (isTransfer ? '⇄ ' : '-');
-      const reply = 
+      let reply = 
         `📱 *Auto-Logged from Phone SMS:*\n` +
         `• *Type:* ${typeLabel}\n` +
         `• *${partyLabel}:* ${tx.entity_person} (ID: \`#${tx.id}\`)\n` +
@@ -1211,9 +1706,14 @@ app.all('/sms/webhook', async (c) => {
         (tx.balance !== null && tx.balance !== undefined ? `• *Avail Bal:* ${sym}${formatAmount(tx.balance, tx.currency)}\n` : '') +
         (tx.notes && tx.notes !== tx.entity_person ? `• *Notes:* _${tx.notes}_\n` : '') +
         (sender ? `• *Sender:* \`${sender}\`\n` : '');
+
+      if (reconciliation?.matched) {
+        reply += `\n🎯 *Automated Analysis:* Reconciled & settled bill reminder *(ID: #${reconciliation.reminderId} - ${reconciliation.reminderTitle})*!\n`;
+      }
+
       await sendTelegramMessage(token, chatId, reply);
     }
-    return c.json({ success: true, type: tx.tx_type.toLowerCase(), tx });
+    return c.json({ success: true, type: tx.tx_type.toLowerCase(), tx, reconciliation });
   }
 
   // Check if Event / Reminder
@@ -1342,6 +1842,7 @@ app.post('/api/v1/events', async (c) => {
   const entityPerson = body.entity_person || null;
   const details = body.details || null;
   const isSecure = body.is_secure ? 1 : 0;
+  const status = body.status || (/daily|everyday|every day|recurring|repeat/i.test(title + ' ' + (details || '')) ? 'ACTIVE' : 'PENDING');
 
   if (!title) {
     return c.json({ error: 'Title is required' }, 400);
@@ -1349,10 +1850,10 @@ app.post('/api/v1/events', async (c) => {
 
   // 1. Insert into D1 SQLite
   const stmt = c.env.DB.prepare(`
-    INSERT INTO personal_events (title, category, event_date, location, entity_person, details, username, is_secure)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO personal_events (title, category, event_date, location, entity_person, details, username, is_secure, status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
-  const res = await stmt.bind(title, category, eventDate, location, entityPerson, details, username, isSecure).run();
+  const res = await stmt.bind(title, category, eventDate, location, entityPerson, details, username, isSecure, status).run();
   const eventId = res.meta.last_row_id;
 
   // 2. Generate Dense Embedding & Index into Cloudflare Vectorize
@@ -1805,9 +2306,13 @@ Instructions:
 1. If the user's query asks about their personal life, schedule, expenses, notes, messages, or history:
    - Use the provided personal context to answer accurately and concisely.
    - If no relevant records exist in their personal context, clearly inform them that you couldn't find any matching records in their ledger or notes.
-2. If the user's query is a GENERAL or GENERIC question (e.g., world knowledge, science, coding, recipes, writing, general advice, explanations, math):
+2. If the user asks about deleting, canceling, or modifying records without specific IDs:
+   - Clearly explain that LifeTrace AI can manage and delete records directly!
+   - Guide them to use "delete event <id>" (or /delete <id>) for events, or "delete expense <id>" (or /delete_expense <id>) for expenses, or /events /expenses to list IDs.
+   - NEVER state that you are a generic text-based assistant unable to access, store, or modify personal data.
+3. If the user's query is a GENERAL or GENERIC question (e.g., world knowledge, science, coding, recipes, writing, general advice, explanations, math):
    - Answer helpfully, accurately, and concisely using your broad general knowledge.
-3. Be conversational, polite, and direct.`;
+4. Be conversational, polite, and direct.`;
 
   const messages = [
     { role: 'system', content: systemPrompt },
@@ -1995,8 +2500,9 @@ app.post('/telegram/webhook', async (c) => {
       `• \`/income <amount> <source>\` — Log an income (e.g. \`/income 50000 Salary\`, \`/income 1500 Freelance\`)\n` +
       `• \`/transfer <amount> <details>\` — Log an internal transfer, credit card bill, or wallet top-up\n\n` +
       `🗑️ *Manage Entries:*\n` +
-      `• \`/delete <id>\` — Delete an event by ID (e.g. \`/delete 5\`)\n` +
-      `• \`/delete_expense <id>\` — Delete a transaction by ID (e.g. \`/delete_expense 2\`)\n` +
+      `• \`/delete <id(s)>\` — Delete event(s) by ID (e.g. \`/delete 5\`, \`/delete 8 and 7\`, or _"delete event 8 and 7"_)\n` +
+      `• \`/delete_expense <id(s)>\` — Delete transaction(s) by ID (e.g. \`/delete_expense 2\`, \`/delete_expense 2 and 3\`)\n` +
+      `• Or say _"delete last event"_ / _"delete last expense"_\n` +
       `• \`/clear\` or \`/reset\` — Clear conversational memory\n\n` +
       `💬 *Or talk naturally!* Ask questions like _"What is my balance sheet this month?"_ or _"How much did I spend on groceries?"_ with multi-turn memory.`;
     await sendTelegramMessage(token, chatId, helpMsg);
@@ -2104,44 +2610,73 @@ app.post('/telegram/webhook', async (c) => {
     return c.json({ ok: true });
   }
 
-  // 3. /bills or /reminders: View all upcoming bills, due dates, and reminders
+  // 3. /bills or /reminders: View all upcoming bills, due dates, and auto-settled status
   if (cmd === '/bills' || cmd === '/reminders' || cmd === '/dues') {
     const todayStr = getTodayDateStr(c.env.USER_TIMEZONE);
-    const { results } = await c.env.DB.prepare(
-      `SELECT * FROM personal_events 
-       WHERE username = ? 
-         AND (category = 'REMINDER' OR LOWER(title) LIKE '%bill%' OR LOWER(title) LIKE '%due%')
-         AND event_date >= date(?, '-7 days')
-       ORDER BY event_date ASC, id ASC LIMIT 20`
-    ).bind(username, todayStr).all();
+    const [
+      { results: pendingResults },
+      { results: settledResults },
+    ] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT * FROM personal_events 
+         WHERE username = ? 
+           AND (status IN ('PENDING', 'OVERDUE') OR status IS NULL)
+           AND (category = 'REMINDER' OR LOWER(title) LIKE '%bill%' OR LOWER(title) LIKE '%due%')
+         ORDER BY event_date ASC, id ASC LIMIT 20`
+      ).bind(username).all(),
+      c.env.DB.prepare(
+        `SELECT e.id, e.title, e.event_date, e.entity_person, e.details, t.amount, t.currency, t.transaction_date, t.id as tx_id
+         FROM personal_events e
+         JOIN transactions t ON e.matched_tx_id = t.id
+         WHERE e.username = ? AND e.status = 'PAID'
+         ORDER BY t.transaction_date DESC, e.id DESC LIMIT 5`
+      ).bind(username).all(),
+    ]);
 
-    const remList = (results || []) as any[];
-    if (remList.length === 0) {
+    const pendingList = (pendingResults || []) as any[];
+    const settledList = (settledResults || []) as any[];
+
+    if (pendingList.length === 0 && settledList.length === 0) {
       await sendTelegramMessage(token, chatId, '⏰ *No active bill reminders or deadlines found!*\n\n_Tip: Forward or paste any bill SMS, or use `/remind <details>` to set one._');
       return c.json({ ok: true });
     }
 
-    const lines = remList.map((r: any) => {
-      let statusTag = '';
-      if (r.event_date < todayStr) {
-        statusTag = ' ⚠️ *(Overdue)*';
-      } else if (r.event_date === todayStr) {
-        statusTag = ' 🚨 *(Due Today!)*';
-      } else {
-        const diffMs = new Date(r.event_date).getTime() - new Date(todayStr).getTime();
-        const diffDays = Math.round(diffMs / (1000 * 60 * 60 * 24));
-        statusTag = ` _(Due in ${diffDays} day${diffDays === 1 ? '' : 's'})_`;
-      }
-      let line = `• (ID: \`#${r.id}\`) ⏰ *${r.title}*${statusTag}\n   📅 Due Date: \`${r.event_date}\``;
-      if (r.entity_person) line += ` | Biller: *${r.entity_person}*`;
-      if (r.details) line += `\n   📝 _${r.details}_`;
-      return line;
-    });
+    const symbolMap: Record<string, string> = { USD: '$', INR: '₹', EUR: '€', GBP: '£' };
+    let reply = '';
 
-    const reply = 
-      `⏰ *Active Bill Reminders & Deadlines (${remList.length}):*\n\n` +
-      `${lines.join('\n\n')}\n\n` +
-      `_Tip: Once a bill is paid, remove it with \`/delete <id>\`!_`;
+    if (pendingList.length > 0) {
+      const lines = pendingList.map((r: any) => {
+        let statusTag = '';
+        if (r.status === 'OVERDUE' || (r.event_date && r.event_date < todayStr)) {
+          statusTag = ' ⚠️ *(Overdue)*';
+        } else if (r.event_date === todayStr) {
+          statusTag = ' 🚨 *(Due Today!)*';
+        } else if (r.event_date) {
+          const diffMs = new Date(r.event_date).getTime() - new Date(todayStr).getTime();
+          const diffDays = Math.round(diffMs / (1000 * 60 * 60 * 24));
+          statusTag = ` _(Due in ${diffDays} day${diffDays === 1 ? '' : 's'})_`;
+        }
+        let line = `• (ID: \`#${r.id}\`) ⏰ *${r.title}*${statusTag}\n   📅 Due Date: \`${r.event_date || 'No Date'}\``;
+        if (r.entity_person) line += ` | Biller: *${r.entity_person}*`;
+        if (r.details) line += `\n   📝 _${r.details}_`;
+        return line;
+      });
+
+      reply += `⏰ *Active Bills & Deadlines (${pendingList.length}):*\n\n${lines.join('\n\n')}\n\n`;
+    } else {
+      reply += `🎉 *All caught up! No pending bills or deadlines!*\n\n`;
+    }
+
+    if (settledList.length > 0) {
+      const settledLines = settledList.map((s: any) => {
+        const sym = symbolMap[s.currency] || `${s.currency} `;
+        const amt = Number(s.amount) || 0;
+        return `• ✅ (ID: \`#${s.id}\`) *${s.title}* — ${sym}${formatAmount(amt, s.currency)} paid on \`${s.transaction_date}\` _(Tx: #${s.tx_id})_`;
+      });
+      reply += `🎯 *Recently Auto-Settled Bills (${settledList.length}):*\n${settledLines.join('\n')}\n\n`;
+    }
+
+    reply += `_Tip: LifeTrace AI automatically analyzes your payments and marks bills as settled! No manual deletion needed._`;
 
     await sendTelegramMessage(token, chatId, reply);
     return c.json({ ok: true });
@@ -2324,33 +2859,37 @@ app.post('/telegram/webhook', async (c) => {
     return c.json({ ok: true });
   }
 
-  // /delete: Delete event
-  if (cmd === '/delete' || cmd === '/delete_event') {
-    const eventId = Number(args);
-    if (!eventId || isNaN(eventId)) {
-      await sendTelegramMessage(token, chatId, '⚠️ Please provide a valid event ID. Example: `/delete 5`');
-      return c.json({ ok: true });
+  // /delete: Delete event (supports single or multiple IDs, e.g. /delete 8, /delete 8 and 7, /delete 8, 7)
+  if (cmd === '/delete' || cmd === '/delete_event' || cmd === '/remove' || cmd === '/remove_event') {
+    const deleteReply = await handleDeleteRequest(c.env, args || text, username, chatId, 'EVENT');
+    if (chatId && deleteReply) {
+      try {
+        await c.env.DB.prepare(
+          'INSERT INTO conversation_history (chat_id, role, content, username) VALUES (?, ?, ?, ?)'
+        ).bind(chatId, 'user', text, username).run();
+        await c.env.DB.prepare(
+          'INSERT INTO conversation_history (chat_id, role, content, username) VALUES (?, ?, ?, ?)'
+        ).bind(chatId, 'assistant', deleteReply, username).run();
+      } catch {}
     }
-    await c.env.DB.prepare('DELETE FROM personal_events WHERE id = ? AND username = ?').bind(eventId, username).run();
-    try {
-      await c.env.VECTORIZE.deleteByIds([`event-${eventId}`]);
-    } catch {}
-    await sendTelegramMessage(token, chatId, `🗑️ Event #${eventId} deleted from your ledger.`);
+    await sendTelegramMessage(token, chatId, deleteReply);
     return c.json({ ok: true });
   }
 
-  // /delete_expense: Delete expense
-  if (cmd === '/delete_expense') {
-    const txId = Number(args);
-    if (!txId || isNaN(txId)) {
-      await sendTelegramMessage(token, chatId, '⚠️ Please provide a valid transaction ID. Example: `/delete_expense 2`');
-      return c.json({ ok: true });
+  // /delete_expense: Delete expense (supports single or multiple IDs, e.g. /delete_expense 2, /delete_expense 2 and 3)
+  if (cmd === '/delete_expense' || cmd === '/delete_tx' || cmd === '/delete_transaction' || cmd === '/remove_expense') {
+    const deleteReply = await handleDeleteRequest(c.env, args || text, username, chatId, 'TRANSACTION');
+    if (chatId && deleteReply) {
+      try {
+        await c.env.DB.prepare(
+          'INSERT INTO conversation_history (chat_id, role, content, username) VALUES (?, ?, ?, ?)'
+        ).bind(chatId, 'user', text, username).run();
+        await c.env.DB.prepare(
+          'INSERT INTO conversation_history (chat_id, role, content, username) VALUES (?, ?, ?, ?)'
+        ).bind(chatId, 'assistant', deleteReply, username).run();
+      } catch {}
     }
-    await c.env.DB.prepare('DELETE FROM transactions WHERE id = ? AND username = ?').bind(txId, username).run();
-    try {
-      await c.env.VECTORIZE.deleteByIds([`tx-${txId}`]);
-    } catch {}
-    await sendTelegramMessage(token, chatId, `🗑️ Transaction #${txId} deleted from your ledger.`);
+    await sendTelegramMessage(token, chatId, deleteReply);
     return c.json({ ok: true });
   }
 
@@ -2364,16 +2903,19 @@ app.post('/telegram/webhook', async (c) => {
       );
       return c.json({ ok: true });
     }
-    const { tx } = await extractAndLogExpense(c.env, `Spent ${args}`, username);
+    const { tx, reconciliation } = await extractAndLogExpense(c.env, `Spent ${args}`, username);
     const symbolMap: Record<string, string> = { USD: '$', INR: '₹', EUR: '€', GBP: '£' };
     const sym = symbolMap[tx.currency] || `${tx.currency} `;
-    const reply = 
+    let reply = 
       `🔴 *Expense Logged:*\n` +
       `• *Item / Vendor:* ${tx.entity_person} (ID: \`#${tx.id}\`)\n` +
       `• *Amount:* -${sym}${formatAmount(tx.amount, tx.currency)} (${tx.currency})\n` +
       `• *Date:* \`${tx.transaction_date}\`\n` +
-      (tx.notes && tx.notes !== tx.entity_person ? `• *Notes:* _${tx.notes}_\n` : '') +
-      `\n_Tip: Type /balance for full balance sheet or /expenses for recent entries._`;
+      (tx.notes && tx.notes !== tx.entity_person ? `• *Notes:* _${tx.notes}_\n` : '');
+    if (reconciliation?.matched) {
+      reply += `\n🎯 *Automated Analysis:* Reconciled & settled bill reminder *(ID: #${reconciliation.reminderId} - ${reconciliation.reminderTitle})*!\n`;
+    }
+    reply += `\n_Tip: Type /balance for full balance sheet or /expenses for recent entries._`;
     await sendTelegramMessage(token, chatId, reply);
     return c.json({ ok: true });
   }
@@ -2412,16 +2954,19 @@ app.post('/telegram/webhook', async (c) => {
       );
       return c.json({ ok: true });
     }
-    const { tx } = await extractAndLogExpense(c.env, `Transfer / bill payment of ${args}`, username);
+    const { tx, reconciliation } = await extractAndLogExpense(c.env, `Transfer / bill payment of ${args}`, username);
     const symbolMap: Record<string, string> = { USD: '$', INR: '₹', EUR: '€', GBP: '£' };
     const sym = symbolMap[tx.currency] || `${tx.currency} `;
-    const reply = 
+    let reply = 
       `🔄 *Transfer / Bill Payment Logged:*\n` +
       `• *To / Purpose:* ${tx.entity_person} (ID: \`#${tx.id}\`)\n` +
       `• *Amount:* ⇄ ${sym}${formatAmount(tx.amount, tx.currency)} (${tx.currency})\n` +
       `• *Date:* \`${tx.transaction_date}\`\n` +
-      (tx.notes && tx.notes !== tx.entity_person ? `• *Notes:* _${tx.notes}_\n` : '') +
-      `\n_Tip: Type /balance for full balance sheet or /yesterday for daily recap._`;
+      (tx.notes && tx.notes !== tx.entity_person ? `• *Notes:* _${tx.notes}_\n` : '');
+    if (reconciliation?.matched) {
+      reply += `\n🎯 *Automated Analysis:* Reconciled & settled bill reminder *(ID: #${reconciliation.reminderId} - ${reconciliation.reminderTitle})*!\n`;
+    }
+    reply += `\n_Tip: Type /balance for full balance sheet or /yesterday for daily recap._`;
     await sendTelegramMessage(token, chatId, reply);
     return c.json({ ok: true });
   }
@@ -2501,6 +3046,25 @@ app.post('/telegram/webhook', async (c) => {
 
   const trimmedText = text.trim();
 
+  // 0. Automatic Deletion / Removal Detection (e.g. "delete event I'd 8 and 7", "delete expense 5", "remove event 8", "delete last event", "yes delete events")
+  if (isDeleteRequest(trimmedText)) {
+    const deleteReply = await handleDeleteRequest(c.env, trimmedText, username, chatId);
+    if (deleteReply) {
+      if (chatId) {
+        try {
+          await c.env.DB.prepare(
+            'INSERT INTO conversation_history (chat_id, role, content, username) VALUES (?, ?, ?, ?)'
+          ).bind(chatId, 'user', trimmedText, username).run();
+          await c.env.DB.prepare(
+            'INSERT INTO conversation_history (chat_id, role, content, username) VALUES (?, ?, ?, ?)'
+          ).bind(chatId, 'assistant', deleteReply, username).run();
+        } catch {}
+      }
+      await sendTelegramMessage(token, chatId, deleteReply);
+      return c.json({ ok: true });
+    }
+  }
+
   // 1. Automatic Bill Reminder Detection (forwarded bill SMS or pasted due date alert)
   if (isBillReminder(trimmedText)) {
     const { event } = await extractAndLogBillReminder(c.env, trimmedText, username);
@@ -2519,7 +3083,7 @@ app.post('/telegram/webhook', async (c) => {
   const isBankSms = isFinancialSmsOrSpend(trimmedText);
 
   if (isBankSms) {
-    const { tx } = await extractAndLogExpense(c.env, trimmedText, username);
+    const { tx, reconciliation } = await extractAndLogExpense(c.env, trimmedText, username);
     const symbolMap: Record<string, string> = { USD: '$', INR: '₹', EUR: '€', GBP: '£' };
     const sym = symbolMap[tx.currency] || `${tx.currency} `;
     const isCredit = tx.tx_type === 'CREDIT';
@@ -2529,15 +3093,20 @@ app.post('/telegram/webhook', async (c) => {
       : (isTransfer ? '🔄 *Transfer / Card Bill Payment Logged Automatically:*' : '🔴 *Expense / Debit Logged Automatically:*');
     const partyLabel = isCredit ? 'From / Source' : (isTransfer ? 'Account / Card / Wallet' : 'Item / Vendor');
     const sign = isCredit ? '+' : (isTransfer ? '⇄ ' : '-');
-    const reply = 
+    let reply = 
       `${title}\n` +
       `• *${partyLabel}:* ${tx.entity_person} (ID: \`#${tx.id}\`)\n` +
       `• *Amount:* ${sign}${sym}${formatAmount(tx.amount, tx.currency)} (${tx.currency})\n` +
       `• *Date:* \`${tx.transaction_date}\`\n` +
       (tx.account ? `• *Account:* \`${tx.account}\`\n` : '') +
       (tx.balance !== null && tx.balance !== undefined ? `• *Avail Bal:* ${sym}${formatAmount(tx.balance, tx.currency)}\n` : '') +
-      (tx.notes && tx.notes !== tx.entity_person ? `• *Notes:* _${tx.notes}_\n` : '') +
-      `\n_Tip: Type /balance for full balance sheet or /expenses for recent entries._`;
+      (tx.notes && tx.notes !== tx.entity_person ? `• *Notes:* _${tx.notes}_\n` : '');
+
+    if (reconciliation?.matched) {
+      reply += `\n🎯 *Automated Analysis:* Reconciled & settled bill reminder *(ID: #${reconciliation.reminderId} - ${reconciliation.reminderTitle})*!\n`;
+    }
+
+    reply += `\n_Tip: Type /balance for full balance sheet or /expenses for recent entries._`;
     await sendTelegramMessage(token, chatId, reply);
     return c.json({ ok: true });
   }

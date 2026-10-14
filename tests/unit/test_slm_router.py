@@ -13,14 +13,15 @@ def test_classify_query_rule_based_vector():
 
 
 def test_route_query_slm_mocked():
-    with patch("requests.post") as mock_post:
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {
-            "response": '{"target_engine": "SQL", "sql_query": "SELECT * FROM transactions WHERE entity_person = \'Alex\'", "rationale": "Financial spending query"}'
-        }
-        mock_post.return_value = mock_response
+    mock_client = MagicMock()
+    mock_client.is_available.return_value = True
+    mock_client.generate.return_value = (
+        '{"target_engine": "SQL", "sql_query": "SELECT * FROM transactions WHERE entity_person = \'Alex\'", "rationale": "Financial spending query"}'
+    )
+    mock_client.get_effective_provider.return_value = "OPENROUTER"
 
+    with patch("src.backend.query.slm_router.get_llm_client", return_value=mock_client):
         res = route_query_slm("How much did I pay Alex?")
         assert res.target_engine == "SQL"
         assert res.sql_query is not None
+
