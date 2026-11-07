@@ -128,7 +128,7 @@ if (numberMatch && numberMatch[2]) {
   regexAmount = parseFloat(numberMatch[2]);
 }
 
-// 2. Pass to Workers AI (Llama 3.1-8B) for semantic categorization and date resolution
+// 2. Pass to Workers AI (Gemma 4 26B) for semantic categorization and date resolution
 const finalAmount = regexAmount ?? parsedAi?.amount ?? 0;
 ```
 

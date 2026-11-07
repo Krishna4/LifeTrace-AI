@@ -482,7 +482,7 @@ async function extractAndLogEvent(
   let parsed: any = null;
 
   try {
-    const aiRes = await env.AI.run('@cf/meta/llama-3.1-8b-instruct-fp8', {
+    const aiRes = await env.AI.run('@cf/google/gemma-4-26b-a4b-it', {
       messages: [
         {
           role: 'system',
@@ -752,7 +752,7 @@ async function extractAndLogBillReminder(
   let parsed: any = null;
 
   try {
-    const aiRes = await env.AI.run('@cf/meta/llama-3.1-8b-instruct-fp8', {
+    const aiRes = await env.AI.run('@cf/google/gemma-4-26b-a4b-it', {
       messages: [
         {
           role: 'system',
@@ -1094,7 +1094,7 @@ async function extractAndLogExpense(
 
   // 2. AI Extraction for deeper context, merchant detection and SMS parsing
   try {
-    const aiRes = await env.AI.run('@cf/meta/llama-3.1-8b-instruct-fp8', {
+    const aiRes = await env.AI.run('@cf/google/gemma-4-26b-a4b-it', {
       messages: [
         {
           role: 'system',
@@ -2328,9 +2328,9 @@ Instructions:
     });
     finalAnswer = (aiRes as any)?.response || '';
   } catch (err) {
-    console.warn('Llama 3.3 failed, falling back to Llama 3.1:', err);
+    console.warn('Llama 3.3 failed, falling back to Gemma 4:', err);
     try {
-      const fallbackRes = await env.AI.run('@cf/meta/llama-3.1-8b-instruct-fp8', {
+      const fallbackRes = await env.AI.run('@cf/google/gemma-4-26b-a4b-it', {
         messages,
         max_tokens: 600,
       });

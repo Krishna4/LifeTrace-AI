@@ -172,7 +172,7 @@ if (numberMatch && numberMatch[2]) {
   regexAmount = parseFloat(numberMatch[2]);
 }
 
-// 2. Pass to Workers AI (Llama 3.1-8B) for semantic categorization and date resolution
+// 2. Pass to Workers AI (Gemma 4 26B) for semantic categorization and date resolution
 const finalAmount = regexAmount ?? parsedAi?.amount ?? 0;</code></pre>
 
 <p>Whether you write <code>/spend 50 groceries</code>, <code>/spend groceries 50</code>, or <code>/spend 500 INR petrol</code>, the edge worker extracts the exact amount and currency in under 15ms, classifies it with Workers AI, stores it in D1, and creates an embedding in Vectorize.</p>
