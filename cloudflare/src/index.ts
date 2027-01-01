@@ -729,31 +729,256 @@ function parseSmsDate(text: string): string | null {
   return null;
 }
 
+// --- Lightweight Declarative SMS Rules Engine (Shared by Edge Worker & Mobile Clients) ---
+
+export interface SmsRule {
+  id: string;
+  name: string;
+  priority: number; // higher runs first
+  action: 'IGNORE' | 'BILL_REMINDER' | 'TRANSACTION';
+  tx_type?: 'DEBIT' | 'CREDIT' | 'TRANSFER';
+  match_any?: string[]; // case-insensitive regex patterns (OR)
+  match_all?: string[]; // case-insensitive regex patterns (AND)
+  exclude?: string[];   // if any matches, rule does not fire
+  enabled: boolean;
+  notes?: string;
+}
+
+export interface SmsRuleMatch {
+  matched: boolean;
+  action: 'IGNORE' | 'BILL_REMINDER' | 'TRANSACTION' | 'NONE';
+  tx_type?: 'DEBIT' | 'CREDIT' | 'TRANSFER';
+  rule_id?: string;
+  rule_name?: string;
+}
+
+const SMS_RULES_VERSION = '2027-01-01.1';
+
+const DEFAULT_SMS_RULES: SmsRule[] = [
+  {
+    id: 'ignore_otp',
+    name: 'OTP & Verification Codes',
+    priority: 100,
+    action: 'IGNORE',
+    match_any: [
+      '\\b(?:otp|one[- ]?time\\s*password|verification\\s+code|secret\\s+code|do\\s+not\\s+share|never\\s+share)\\b',
+      'isyouronetimepasswordfor',
+    ],
+    enabled: true,
+    notes: 'Blocks OTPs (including space-stripped variants) from being logged as credits/debits.',
+  },
+  {
+    id: 'ignore_broker_depository',
+    name: 'Broker Balance & Depository Alerts',
+    priority: 95,
+    action: 'IGNORE',
+    match_any: [
+      'reported\\s+your\\s+fund\\s+bal',
+      'securities\\s+bal',
+      'excludes\\s+your\\s+bank,\\s*dp\\s*&\\s*pms',
+      '\\b(?:traded\\s+value|turnover\\s+of|capital\\s+market\\s+segment|derivatives\\s+segment|equity\\s+segment)\\b',
+      '\\b(?:national\\s+stock\\s+exchange|nsetra|bseltd|nseipo|nsewel|bse\\s+limited)\\b',
+      '\\b(?:bo\\s+id|e-dis\\s+facility|edis\\s+transaction|cdsl|nsdl)\\b',
+      'check\\s+your\\s+registered\\s+email.*contact\\s+broker',
+    ],
+    enabled: true,
+    notes: 'Skips Zerodha/Upstox fund-balance reports and NSE/BSE/CDSL/NSDL info alerts (without dropping real demat AMC debits).',
+  },
+  {
+    id: 'ignore_alert_policy_notice',
+    name: 'SMS Alert Policy Notices',
+    priority: 92,
+    action: 'IGNORE',
+    match_any: [
+      'sms\\s+alerts.*discontinued',
+      'will\\s+stop.*sms\\s+alerts',
+      'electronic\\s+banking\\s+transactions.*discontinued',
+    ],
+    exclude: [
+      '\\b(?:has\\s+been\\s+debited|debited\\s+from|credited\\s+to|spent\\s+on|used\\s+at)\\b',
+    ],
+    enabled: true,
+    notes: 'Skips bank announcements like discontinued SMS alerts below a threshold.',
+  },
+  {
+    id: 'ignore_txn_limit_notice',
+    name: 'Txn Limit & Beneficiary Notices',
+    priority: 91,
+    action: 'IGNORE',
+    match_any: [
+      'internet\\s+banking\\s+txn\\s+limit',
+      'txn\\s+limit.*(?:reduced|changed|updated|revised|exceeded)',
+      'limit.*beneficiaries\\s+added',
+    ],
+    exclude: [
+      '\\b(?:has\\s+been\\s+debited|debited\\s+from|credited\\s+to)\\b',
+    ],
+    enabled: true,
+    notes: 'Skips informational banking limit changes.',
+  },
+  {
+    id: 'ignore_order_or_queued_plan',
+    name: 'Order Confirmations & Queued Recharge Info',
+    priority: 90,
+    action: 'IGNORE',
+    match_any: [
+      'your\\s+order.*has\\s+been\\s+confirmed',
+      'expected\\s+delivery\\s*:',
+      'recharged\\s+plan.*currently\\s+in\\s+queue',
+      'currently\\s+in\\s+queue.*active\\s+plan',
+    ],
+    exclude: [
+      '\\b(?:has\\s+been\\s+debited|debited\\s+from|credited\\s+to|payment\\s+received|paid\\s+to)\\b',
+    ],
+    enabled: true,
+    notes: 'Avoids double-logging order confirmations or queued telecom plan messages.',
+  },
+  {
+    id: 'ignore_promo_offers',
+    name: 'Promotional Offers',
+    priority: 88,
+    action: 'IGNORE',
+    match_any: [
+      '\\b(?:pre-?approved|limited\\s+period\\s+offer|apply\\s+now|cashback\\s+offer)\\b',
+    ],
+    exclude: [
+      '\\b(?:has\\s+been\\s+debited|debited\\s+from|credited\\s+to|spent\\s+on|payment\\s+received)\\b',
+    ],
+    enabled: true,
+  },
+  {
+    id: 'bill_future_auto_debit',
+    name: 'Future / Scheduled / Auto-Debit Alerts',
+    priority: 85,
+    action: 'BILL_REMINDER',
+    match_any: [
+      '\\b(?:will\\s+be\\s+debited|to\\s+be\\s+debited|shall\\s+be\\s+debited|going\\s+to\\s+be\\s+debited)\\b',
+      '\\bscheduled\\s+(?:to\\s+be\\s+|for\\s+)?debit(?:ed)?\\b',
+      '\\bauto[- ]?debit\\b.*\\b(?:scheduled|due|upcoming|on\\s+\\d)\\b',
+      '\\b(?:e[- ]?mandate|nach|standing\\s+instruction)\\b.*\\b(?:due|will\\s+be|scheduled|upcoming)\\b',
+      '\\bis\\s+due\\s+(?:tomorrow|today)\\b',
+    ],
+    exclude: [
+      '\\b(?:has\\s+been\\s+debited|was\\s+debited|payment\\s+received|successful\\s+recharge|recharge.*successful)\\b',
+      '(?<!will\\s+be\\s)(?<!to\\s+be\\s)(?<!shall\\s+be\\s)\\bdebited\\s+from\\b',
+    ],
+    enabled: true,
+    notes: 'Routes future/scheduled/auto-debit and policy-due notices to Bill Reminders instead of actual debits.',
+  },
+  {
+    id: 'bill_reminder_due',
+    name: 'Bill Due & Statement Reminders',
+    priority: 80,
+    action: 'BILL_REMINDER',
+    match_any: [
+      '\\b(?:is\\s+due\\s+on|due\\s+on|due\\s+date|due\\s+by|pay\\s+by|pay\\s+before|last\\s+date|pay\\s+now)\\b',
+      '\\b(?:total\\s+amt\\s+due|total\\s+amount\\s+due|total\\s+due|min\\s+amt\\s+due|minimum\\s+amt\\s+due|min\\s+due|minimum\\s+due)\\b',
+      '\\b(?:bill\\s+generated|statement\\s+generated|statement\\s+for.*ready|bill\\s+for.*ready|e-stmt)\\b',
+      '\\b(?:premium\\s+due|premium\\s+is\\s+due|renewal\\s+premium|policy.*is\\s+due)\\b',
+      '\\b(?:bill\\s+reminder|payment\\s+reminder|electricity\\s+bill|broadband\\s+bill|water\\s+bill|gas\\s+bill).*(?:due|pay)\\b',
+    ],
+    exclude: [
+      '\\b(?:debited|debited\\s+from|has\\s+been\\s+debited|paid\\s+to|spent|charged\\s+to|withdrawn|payment\\s+received|recharge.*successful|successful\\s+recharge|transferred\\s+to|sent\\s+to)\\b',
+      '\\bcredit\\s+card\\s+xx\\d+\\s+used\\b',
+      '\\breport\\s+fraud\\b',
+    ],
+    enabled: true,
+    notes: 'Captures due/statement reminders while excluding completed spend alerts (including HSBC card-used alerts that mention "due").',
+  },
+];
+
+function compileSafeRegex(pattern: string): RegExp | null {
+  try {
+    return new RegExp(pattern, 'i');
+  } catch {
+    return null;
+  }
+}
+
+function evaluateSmsRules(text: string, rules: SmsRule[] = DEFAULT_SMS_RULES): SmsRuleMatch {
+  const input = (text || '').trim();
+  if (!input) return { matched: false, action: 'NONE' };
+
+  const ordered = rules
+    .filter((r) => r.enabled)
+    .slice()
+    .sort((a, b) => b.priority - a.priority);
+
+  for (const rule of ordered) {
+    if (rule.exclude && rule.exclude.length > 0) {
+      const excluded = rule.exclude.some((p) => {
+        const re = compileSafeRegex(p);
+        return re ? re.test(input) : false;
+      });
+      if (excluded) continue;
+    }
+
+    if (rule.match_all && rule.match_all.length > 0) {
+      const allMatched = rule.match_all.every((p) => {
+        const re = compileSafeRegex(p);
+        return re ? re.test(input) : false;
+      });
+      if (!allMatched) continue;
+    }
+
+    if (rule.match_any && rule.match_any.length > 0) {
+      const anyMatched = rule.match_any.some((p) => {
+        const re = compileSafeRegex(p);
+        return re ? re.test(input) : false;
+      });
+      if (!anyMatched) continue;
+    }
+
+    return {
+      matched: true,
+      action: rule.action,
+      ...(rule.tx_type ? { tx_type: rule.tx_type } : {}),
+      rule_id: rule.id,
+      rule_name: rule.name,
+    };
+  }
+
+  return { matched: false, action: 'NONE' };
+}
+
+function unwrapNestedSmsPayload(rawText: string, sender = ''): { text: string; sender: string } {
+  let text = (rawText || '').trim();
+  let from = (sender || '').trim();
+
+  if (text.startsWith('{')) {
+    try {
+      const inner = JSON.parse(text);
+      if (inner && typeof inner === 'object') {
+        const extracted = inner.message || inner.text || inner.sms || inner.body || inner.content;
+        if (typeof extracted === 'string' && extracted.trim()) {
+          text = extracted.trim();
+        }
+        if (!from) {
+          const innerFrom = inner.from || inner.sender || inner.number;
+          if (typeof innerFrom === 'string' && innerFrom.trim()) from = innerFrom.trim();
+        }
+        return { text, sender: from };
+      }
+    } catch {
+      // Malformed / unescaped JSON wrapper from MacroDroid/Tasker: extract inner "message" & "from" safely
+      const originalRaw = text;
+      const msgMatch = originalRaw.match(/"(?:message|text|sms|body)"\s*:\s*"([\s\S]*?)(?:"\s*,\s*"(?:from|sender|number|timestamp|date)"|"\s*\}|$)/i);
+      if (msgMatch && msgMatch[1]) {
+        text = msgMatch[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').trim();
+      }
+      if (!from) {
+        const fromMatch = originalRaw.match(/"(?:from|sender|number)"\s*:\s*"([^"]+)"/i);
+        if (fromMatch && fromMatch[1]) from = fromMatch[1].trim();
+      }
+    }
+  }
+
+  return { text, sender: from };
+}
+
 function isBillReminder(text: string): boolean {
-  const lower = text.toLowerCase();
-
-  // If message clearly indicates money was already debited, spent, transferred, or received, it's a completed transaction, not just a reminder
-  const isCompletedSpend = /\b(debited|debited from|has been debited|paid to|spent|charged to|withdrawn|payment received|recharge.*successful|successful recharge|transferred to|sent to)\b/i.test(lower);
-  if (isCompletedSpend) {
-    return false;
-  }
-
-  // Must have a reminder / due / statement signal
-  const hasDueSignal = (
-    /\b(is due on|due on|due date|due by|pay by|pay before|last date)\b/i.test(lower) ||
-    /\b(total amt due|total amount due|total due|min amt due|minimum amt due|min due|minimum due)\b/i.test(lower) ||
-    /\b(bill generated|statement generated|statement for.*ready|bill for.*ready|e-stmt)\b/i.test(lower) ||
-    /\b(premium due|premium is due|renewal premium|policy.*is due)\b/i.test(lower) ||
-    /\b(bill reminder|payment reminder|electricity bill|broadband bill|water bill|gas bill).*(?:due|pay)\b/i.test(lower)
-  );
-
-  if (!hasDueSignal) {
-    return false;
-  }
-
-  // Must mention an amount or money
-  const hasMoney = /(?:(INR|RS\.?|₹|\$|€|£)\s*[0-9]|[0-9]+\s*(?:inr|rs|usd|\$))/i.test(text);
-  return hasMoney;
+  const match = evaluateSmsRules(text);
+  return match.matched && match.action === 'BILL_REMINDER';
 }
 
 async function extractAndLogBillReminder(
@@ -929,24 +1154,10 @@ Return ONLY valid JSON without markdown code fences:`,
 
 function isFinancialSmsOrSpend(text: string): boolean {
   const trimmed = text.trim();
+  const ruleMatch = evaluateSmsRules(trimmed);
 
-  // 1. Filter out OTPs, verification codes, and authentication messages (never log OTPs as transactions)
-  if (/\b(?:otp|one[- ]time password|verification code|secret code|do not share|never share)\b/i.test(trimmed)) {
-    return false;
-  }
-
-  // 2. Filter out Bill Reminders & Statement Due alerts (these should be logged as REMINDERS, NOT completed transactions!)
-  if (isBillReminder(trimmed)) {
-    return false;
-  }
-
-  // 3. Filter out Stock Exchange & Depository informational notifications (NSE, BSE, CDSL, NSDL trade/turnover alerts)
-  if (
-    /\b(?:traded value|turnover of|capital market segment|derivatives segment|equity segment)\b/i.test(trimmed) ||
-    /\b(?:national stock exchange|nsetra|bseltd|nseipo|nsewel|bse limited)\b/i.test(trimmed) ||
-    /\b(?:bo id|e-dis facility|edis transaction|cdsl|nsdl|demat)\b/i.test(trimmed) ||
-    /\b(?:check your registered email.*contact broker)\b/i.test(trimmed)
-  ) {
+  // 1. Rules engine handles IGNORE (OTPs, broker balances, alert policy/txn-limit/order notices) and BILL_REMINDER (future/scheduled debits & dues)
+  if (ruleMatch.matched && (ruleMatch.action === 'IGNORE' || ruleMatch.action === 'BILL_REMINDER')) {
     return false;
   }
 
@@ -1705,6 +1916,41 @@ app.get('/', (c) => {
   });
 });
 
+// --- Mobile-Syncable SMS Rules Endpoints (Zero DB / Zero Neurons) ---
+
+app.get('/sms/rules', (c) => {
+  return c.json({
+    version: SMS_RULES_VERSION,
+    engine: 'lifetrace-sms-rules',
+    description: 'Lightweight declarative rules shared between Cloudflare Edge Worker and mobile clients (MacroDroid/Tasker/apps). Higher priority runs first; first match wins.',
+    rules: DEFAULT_SMS_RULES,
+  }, 200, { 'Cache-Control': 'public, max-age=3600' });
+});
+
+app.post('/sms/rules/test', async (c) => {
+  let rawText = '';
+  let sender = '';
+  try {
+    const json = await c.req.json();
+    rawText = String(json.message || json.text || json.sms || json.body || '');
+    sender = String(json.from || json.sender || '');
+  } catch {
+    rawText = await c.req.text();
+  }
+  const unwrapped = unwrapNestedSmsPayload(rawText, sender);
+  const ruleMatch = evaluateSmsRules(unwrapped.text);
+  const wouldRouteTo = ruleMatch.matched
+    ? ruleMatch.action
+    : (isFinancialSmsOrSpend(unwrapped.text) ? 'TRANSACTION' : 'OTHER');
+  return c.json({
+    version: SMS_RULES_VERSION,
+    unwrapped_text: unwrapped.text,
+    sender: unwrapped.sender,
+    rule_match: ruleMatch,
+    would_route_to: wouldRouteTo,
+  });
+});
+
 // --- Dedicated Phone SMS Ingestion Webhook (for MacroDroid / Tasker / Shortcuts) ---
 // Accepts JSON, Form Data, Plain Text, or Query Parameters from mobile automation apps
 app.all('/sms/webhook', async (c) => {
@@ -1737,7 +1983,9 @@ app.all('/sms/webhook', async (c) => {
     sender = c.req.query('from') || c.req.query('sender') || sender;
   }
 
-  rawText = (rawText || '').trim();
+  const unwrapped = unwrapNestedSmsPayload(rawText, sender);
+  rawText = unwrapped.text;
+  sender = unwrapped.sender;
   if (!rawText) {
     return c.json({ error: 'No SMS message text found in payload. Provide `message` in JSON, form body, or query param.' }, 400);
   }
@@ -1746,8 +1994,20 @@ app.all('/sms/webhook', async (c) => {
   const token = c.env.TELEGRAM_BOT_TOKEN;
   const chatId = c.env.TELEGRAM_CHAT_ID;
 
-  // 1. Check if Bill Reminder (credit card statement due, insurance premium due, utility bills)
-  if (isBillReminder(rawText)) {
+  // 0. Run Lightweight Declarative Rules Engine (0 AI Neurons!)
+  const ruleMatch = evaluateSmsRules(rawText);
+  if (ruleMatch.matched && ruleMatch.action === 'IGNORE') {
+    return c.json({
+      success: true,
+      skipped: true,
+      type: 'ignored',
+      rule_id: ruleMatch.rule_id,
+      rule_name: ruleMatch.rule_name,
+    });
+  }
+
+  // 1. Check if Bill Reminder (credit card statement due, insurance premium due, future/auto-debit, utility bills)
+  if (ruleMatch.matched && ruleMatch.action === 'BILL_REMINDER') {
     const { event } = await extractAndLogBillReminder(c.env, rawText, username);
     if (token && chatId) {
       const reply = 
