@@ -1012,11 +1012,11 @@ async function reconcileTransactionWithReminders(
   const txCurrency = (tx.currency || 'INR').toUpperCase();
 
   // Stop words to ignore when comparing entity names
-  const stopWords = new Set(['bank', 'pvt', 'ltd', 'card', 'in', 'pay', 'the', 'bill', 'payment', 'transfer', 'account', 'self']);
+  const stopWords = new Set(['bank', 'pvt', 'ltd', 'card', 'in', 'pay', 'the', 'bill', 'payment', 'transfer', 'account', 'self', 'inr', 'usd', 'eur', 'gbp', 'debited', 'credited', 'sent', 'received', 'via', 'upi', 'imps', 'neft']);
   const txTokens = `${txEntity} ${txNotes}`
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
-    .filter(t => t.length > 2 && !stopWords.has(t));
+    .filter(t => t.length > 2 && !/^\d+$/.test(t) && !stopWords.has(t));
 
   let bestMatch: any = null;
   let bestScore = 0;
@@ -1028,10 +1028,20 @@ async function reconcileTransactionWithReminders(
     const remDetails = (rem.details || '').toLowerCase();
     const remFull = `${remTitle} ${remEntity} ${remDetails}`;
 
-    // Skip if reminder explicitly mentions a different currency
-    const remCurrencyMatch = remFull.match(/\b(inr|usd|eur|gbp|cad|aud|sgd)\b/i);
-    if (remCurrencyMatch && remCurrencyMatch[1].toUpperCase() !== txCurrency) {
-      continue;
+    // Skip if reminder explicitly mentions a different currency (including symbols / Rs.)
+    const remCurrencyMatch = remFull.match(/\b(inr|usd|eur|gbp|cad|aud|sgd)\b|\brs\.?|₹|\$|€|£/i);
+    if (remCurrencyMatch) {
+      const token = remCurrencyMatch[0].toLowerCase();
+      const remCurr = token.startsWith('rs') || token === '₹'
+        ? 'INR'
+        : token === '$'
+          ? 'USD'
+          : token === '€'
+            ? 'EUR'
+            : token === '£'
+              ? 'GBP'
+              : token.toUpperCase();
+      if (remCurr !== txCurrency) continue;
     }
 
     // 1. Entity / Keyword matching (REQUIRED so exact amount alone never settles an unrelated bill)
@@ -1057,13 +1067,13 @@ async function reconcileTransactionWithReminders(
     const exactMatch = numbers.some(n => Math.abs(n - txAmt) < 0.5);
     const closeMatch = numbers.some(n => Math.abs(n - txAmt) <= Math.max(1, txAmt * 0.05));
 
-    if (exactMatch) {
-      score += 100;
-    } else if (closeMatch) {
-      score += 60;
+    // Amount MUST match (exact or within 5%) — entity tokens alone must never settle a bill of a different amount
+    if (!exactMatch && !closeMatch) {
+      continue;
     }
 
-    // Requires entity token match (+40 min) AND at least a close/exact amount match (+60/+100)
+    score += exactMatch ? 100 : 60;
+
     if (score >= 100 && score > bestScore) {
       bestScore = score;
       bestMatch = rem;
@@ -1188,7 +1198,7 @@ Return ONLY valid JSON without markdown code fences:`,
     /(?:fastag|wallet).*(?:recharge|top-?up|loaded)/i.test(rawText) ||
     /(?:added|loaded)\s+(?:money\s+)?to\s+(?:your\s+)?(?:wallet|fastag|amazon\s*pay|payzapp)/i.test(rawText) ||
     // Self-transfers & sweeps between user accounts
-    /\b(?:transferred to self|transfer to own|sweep-in|sweep-out|self-transfer|self transfer)\b/i.test(rawText) ||
+    /\b(?:transferred to self|credited from self|received from self|transfer to own|from own account|sweep-in|sweep-out|self-transfer|self transfer)\b/i.test(rawText) ||
     matchesOwnAlias
   );
 
