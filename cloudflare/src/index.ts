@@ -12,6 +12,8 @@ export interface Env {
   DEFAULT_USER?: string;
   USER_TIMEZONE?: string;
   ENVIRONMENT?: string;
+  RAG_MODEL?: string;
+  SELF_TRANSFER_ALIASES?: string;
 }
 
 const app = new Hono<{ Bindings: Env }>();
@@ -38,6 +40,34 @@ app.use('/api/v1/*', async (c, next) => {
 });
 
 // --- Helper Functions ---
+
+function matchesSelfTransferAlias(rawText: string, aliasesCsv?: string): boolean {
+  if (!aliasesCsv) return false;
+  const escaped = aliasesCsv
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 3)
+    .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  if (escaped.length === 0) return false;
+  return new RegExp(`\\b(?:${escaped.join('|')})\\b`, 'i').test(rawText);
+}
+
+function extractAiText(aiRes: any): string {
+  if (typeof aiRes === 'string') return aiRes;
+  if (!aiRes || typeof aiRes !== 'object') return '';
+  if (typeof aiRes.response === 'string') return aiRes.response;
+  if (typeof aiRes.result?.response === 'string') return aiRes.result.response;
+  const content =
+    aiRes.choices?.[0]?.message?.content ??
+    aiRes.result?.choices?.[0]?.message?.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part: any) => (typeof part === 'string' ? part : part?.text || ''))
+      .join('');
+  }
+  return '';
+}
 
 function getTodayDateStr(timezone?: string): string {
   try {
@@ -239,11 +269,11 @@ async function getDailyDigestData(
        ORDER BY id ASC`
     ).bind(username, targetDate).all(),
 
-    // 2. Active reminders (daily habits / persistent reminders / upcoming bills)
+    // 2. Active reminders (daily habits / persistent reminders / pending & overdue bills)
     env.DB.prepare(
       `SELECT * FROM personal_events 
        WHERE username = ? 
-         AND (status IN ('PENDING', 'ACTIVE') OR status IS NULL)
+         AND (status IN ('PENDING', 'OVERDUE', 'ACTIVE') OR status IS NULL)
          AND (
            category = 'REMINDER' 
            OR LOWER(title) LIKE '%remind%' 
@@ -257,20 +287,8 @@ async function getDailyDigestData(
            OR LOWER(details) LIKE '%recurring%'
            OR LOWER(details) LIKE '%repeat%'
          )
-         AND (
-           event_date >= ?
-           OR event_date IS NULL
-           OR LOWER(title) LIKE '%daily%' 
-           OR LOWER(title) LIKE '%everyday%' 
-           OR LOWER(title) LIKE '%every day%'
-           OR LOWER(details) LIKE '%daily%' 
-           OR LOWER(details) LIKE '%everyday%' 
-           OR LOWER(details) LIKE '%every day%'
-           OR LOWER(details) LIKE '%recurring%'
-           OR LOWER(details) LIKE '%repeat%'
-         )
        ORDER BY id DESC LIMIT 10`
-    ).bind(username, targetDate).all(),
+    ).bind(username).all(),
 
     // 3. Upcoming events & bill deadlines in next 5 days (excluding paid/settled)
     env.DB.prepare(
@@ -510,15 +528,10 @@ Rules:
       ],
       max_tokens: 600,
       temperature: 0.1,
+      chat_template_kwargs: { enable_thinking: false },
     });
 
-    let responseText = '';
-    if (typeof aiRes === 'string') {
-      responseText = aiRes;
-    } else if (aiRes && typeof aiRes === 'object') {
-      responseText = (aiRes as any).response || (aiRes as any).result?.response || JSON.stringify(aiRes);
-    }
-
+    const responseText = extractAiText(aiRes);
     const jsonMatch = responseText.match(/\{[\s\S]*\}/);
     if (jsonMatch) {
       parsed = JSON.parse(jsonMatch[0]);
@@ -772,13 +785,10 @@ Return ONLY valid JSON without markdown code fences:`,
       ],
       max_tokens: 300,
       temperature: 0.1,
+      chat_template_kwargs: { enable_thinking: false },
     });
 
-    let responseText = '';
-    if (typeof aiRes === 'string') responseText = aiRes;
-    else if (aiRes && typeof aiRes === 'object') {
-      responseText = (aiRes as any).response || (aiRes as any).result?.response || JSON.stringify(aiRes);
-    }
+    const responseText = extractAiText(aiRes);
     const jsonMatch = responseText.match(/\{[\s\S]*\}/);
     if (jsonMatch) parsed = JSON.parse(jsonMatch[0]);
   } catch (err) {
@@ -835,16 +845,26 @@ Return ONLY valid JSON without markdown code fences:`,
         FROM transactions
         WHERE username = ? AND tx_type IN ('DEBIT', 'TRANSFER')
           AND transaction_date >= date(?, '-7 days')
+          AND NOT EXISTS (
+            SELECT 1 FROM personal_events pe
+            WHERE pe.matched_tx_id = transactions.id AND pe.status = 'PAID' AND pe.username = ?
+          )
         ORDER BY id DESC LIMIT 20
-      `).bind(username, todayStr).all();
+      `).bind(username, todayStr, username).all();
 
       const txs = (recentTxs || []) as any[];
-      const billerLower = biller.toLowerCase();
+      const billerLower = biller.trim().toLowerCase();
+      const targetCurrency = (currency || 'INR').toUpperCase();
       for (const t of txs) {
-        const tEntity = (t.entity_person || '').toLowerCase();
+        const tEntity = (t.entity_person || '').trim().toLowerCase();
         const tNotes = (t.notes || '').toLowerCase();
+        const tCurrency = (t.currency || 'INR').toUpperCase();
         const tAmt = Number(t.amount) || 0;
-        const isEntityMatch = billerLower.includes(tEntity) || tEntity.includes(billerLower) || tNotes.includes(billerLower);
+        if (tCurrency !== targetCurrency) continue;
+        const isEntityMatch =
+          billerLower.length >= 2 &&
+          ((tEntity.length >= 2 && (billerLower.includes(tEntity) || tEntity.includes(billerLower))) ||
+            tNotes.includes(billerLower));
         const isAmtMatch = Math.abs(tAmt - amountDue) < 1;
         if (isEntityMatch && isAmtMatch) {
           alreadyPaidTx = t;
@@ -855,8 +875,8 @@ Return ONLY valid JSON without markdown code fences:`,
         await env.DB.prepare(`
           UPDATE personal_events
           SET status = 'PAID', matched_tx_id = ?
-          WHERE id = ?
-        `).bind(alreadyPaidTx.id, eventId).run();
+          WHERE id = ? AND username = ?
+        `).bind(alreadyPaidTx.id, eventId, username).run();
         console.log(`Auto-reconciled bill reminder #${eventId} with pre-existing transaction #${alreadyPaidTx.id}`);
       }
     } catch (e) {
@@ -989,6 +1009,7 @@ async function reconcileTransactionWithReminders(
   const txEntity = (tx.entity_person || '').toLowerCase();
   const txNotes = (tx.notes || '').toLowerCase();
   const txAmt = Number(tx.amount) || 0;
+  const txCurrency = (tx.currency || 'INR').toUpperCase();
 
   // Stop words to ignore when comparing entity names
   const stopWords = new Set(['bank', 'pvt', 'ltd', 'card', 'in', 'pay', 'the', 'bill', 'payment', 'transfer', 'account', 'self']);
@@ -1007,15 +1028,31 @@ async function reconcileTransactionWithReminders(
     const remDetails = (rem.details || '').toLowerCase();
     const remFull = `${remTitle} ${remEntity} ${remDetails}`;
 
-    // 1. Entity / Keyword matching
-    const matchingTokens = txTokens.filter(token => remFull.includes(token));
-    if (matchingTokens.length > 0) {
-      score += 40 * matchingTokens.length;
+    // Skip if reminder explicitly mentions a different currency
+    const remCurrencyMatch = remFull.match(/\b(inr|usd|eur|gbp|cad|aud|sgd)\b/i);
+    if (remCurrencyMatch && remCurrencyMatch[1].toUpperCase() !== txCurrency) {
+      continue;
     }
 
-    // 2. Amount matching
-    const amtMatches = remFull.match(/[\d,]+(?:\.\d+)?/g) || [];
-    const numbers = amtMatches.map(str => parseFloat(str.replace(/,/g, ''))).filter(n => !isNaN(n) && n > 0);
+    // 1. Entity / Keyword matching (REQUIRED so exact amount alone never settles an unrelated bill)
+    const matchingTokens = txTokens.filter(token => remFull.includes(token));
+    if (matchingTokens.length === 0) {
+      continue;
+    }
+    score += 40 * matchingTokens.length;
+
+    // 2. Amount matching (only extract explicit currency / due-amount values, ignoring card last-4, dates, policy/ref numbers, and min due)
+    const sanitizedForAmt = remFull
+      .replace(/\b(?:min(?:imum)?(?:\s+amt|\s+amount)?\s+due)\s*[:\-]?\s*(?:inr|rs\.?|₹|\$|€|£)?\s*[\d,]+(?:\.\d+)?/gi, ' ')
+      .replace(/\b(?:card|a\/c|acct?|policy|ref|ca|consumer|xx+)\s*[:#\-\s]*[\d,]+/gi, ' ')
+      .replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ');
+    const amtPattern = /(?:(?:inr|rs\.?|₹|\$|€|£)\s*([\d,]+(?:\.\d+)?)|(?:total\s+(?:amt|amount)\s+due|amount\s+due|bill\s+amount|premium)\s*[:\-]?\s*([\d,]+(?:\.\d+)?))/gi;
+    const numbers: number[] = [];
+    let amtM: RegExpExecArray | null;
+    while ((amtM = amtPattern.exec(sanitizedForAmt)) !== null) {
+      const n = parseFloat((amtM[1] || amtM[2] || '').replace(/,/g, ''));
+      if (!isNaN(n) && n > 0) numbers.push(n);
+    }
 
     const exactMatch = numbers.some(n => Math.abs(n - txAmt) < 0.5);
     const closeMatch = numbers.some(n => Math.abs(n - txAmt) <= Math.max(1, txAmt * 0.05));
@@ -1026,6 +1063,7 @@ async function reconcileTransactionWithReminders(
       score += 60;
     }
 
+    // Requires entity token match (+40 min) AND at least a close/exact amount match (+60/+100)
     if (score >= 100 && score > bestScore) {
       bestScore = score;
       bestMatch = rem;
@@ -1106,7 +1144,7 @@ Analyze the user message (which may be a bank SMS alert, credit card notificatio
   "amount": number (The actual currency amount in RUPEES or DOLLARS, NOT in paise or cents! E.g. For 'Rs. 190', amount MUST BE 190, NEVER 19000. Do NOT multiply by 100. Do NOT use account numbers, card numbers, UPI reference numbers, or dates as amount),
   "currency": "INR" | "USD" | "EUR" | "GBP",
   "transaction_date": "YYYY-MM-DD (resolve dates in SMS like 23-Sep-26 or 17-Sep-26 into YYYY-MM-DD)",
-  "account": "Card or account identifier if mentioned (e.g. 'a/c xx7663', 'SBI Card', or null)",
+  "account": "Card or account identifier if mentioned (e.g. 'a/c xx1234', 'SBI Card', or null)",
   "balance": number | null (Available or updated account balance if stated in the message e.g. from 'Avail Bal: Rs 1,45,230', otherwise null),
   "notes": "Bank name, UPI reference number, payment mode, or short description"
 }
@@ -1125,15 +1163,10 @@ Return ONLY valid JSON without markdown code fences:`,
       ],
       max_tokens: 350,
       temperature: 0.1,
+      chat_template_kwargs: { enable_thinking: false },
     });
 
-    let responseText = '';
-    if (typeof aiRes === 'string') {
-      responseText = aiRes;
-    } else if (aiRes && typeof aiRes === 'object') {
-      responseText = (aiRes as any).response || (aiRes as any).result?.response || JSON.stringify(aiRes);
-    }
-
+    const responseText = extractAiText(aiRes);
     const jsonMatch = responseText.match(/\{[\s\S]*\}/);
     if (jsonMatch) {
       parsed = JSON.parse(jsonMatch[0]);
@@ -1141,6 +1174,8 @@ Return ONLY valid JSON without markdown code fences:`,
   } catch (err) {
     console.warn('AI expense extraction warning:', err);
   }
+
+  const matchesOwnAlias = matchesSelfTransferAlias(rawText, env.SELF_TRANSFER_ALIASES);
 
   // Check if this is a transfer/bill payment/wallet recharge:
   const isTransfer = (
@@ -1154,7 +1189,7 @@ Return ONLY valid JSON without markdown code fences:`,
     /(?:added|loaded)\s+(?:money\s+)?to\s+(?:your\s+)?(?:wallet|fastag|amazon\s*pay|payzapp)/i.test(rawText) ||
     // Self-transfers & sweeps between user accounts
     /\b(?:transferred to self|transfer to own|sweep-in|sweep-out|self-transfer|self transfer)\b/i.test(rawText) ||
-    /\b(?:muralikris|muralikrishnad|murali krishna)\b/i.test(rawText)
+    matchesOwnAlias
   );
 
   // Check if this is a transfer to a beneficiary/payee (always a DEBIT for the user)
@@ -1236,7 +1271,7 @@ Return ONLY valid JSON without markdown code fences:`,
     : (regexEntity !== 'General Expense' ? regexEntity : defaultEntity);
 
   if (txType === 'TRANSFER') {
-    if (/\b(?:muralikris|muralikrishnad|murali krishna)\b/i.test(rawText) || /\b(?:self[- ]transfer|transfer to own)\b/i.test(rawText)) {
+    if (matchesOwnAlias || /\b(?:self[- ]transfer|transfer to own)\b/i.test(rawText)) {
       entity = 'Self Transfer (Account to Account)';
     }
   }
@@ -1334,22 +1369,39 @@ Return ONLY valid JSON without markdown code fences:`,
 
 // --- Deletion & Removal Management Helpers ---
 
-function parseTargetIds(text: string): number[] {
+function parseTargetIds(text: string, requireExplicitMarker = false): number[] {
   // Normalize mobile keyboard autocorrects: "i'd", "I'd", "id's", "ids", "ID's" -> "id"
   const normalized = text.replace(/\b(i['’]d|id['’]s|ids)\b/gi, 'id');
   // Strip ISO dates (YYYY-MM-DD) so dates aren't mistaken as IDs
-  const withoutDates = normalized.replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ');
-  const numberTokens = withoutDates.match(/\b\d+\b/g);
+  const withoutDates = normalized.replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ').trim();
+
   const matches: number[] = [];
-  if (numberTokens) {
-    for (const numStr of numberTokens) {
-      const n = parseInt(numStr, 10);
-      if (!isNaN(n) && n > 0 && n < 10000000) {
-        if (!matches.includes(n)) matches.push(n);
-      }
+  const pushValid = (numStr: string) => {
+    const n = parseInt(numStr, 10);
+    if (!isNaN(n) && n > 0 && n < 10000000 && !matches.includes(n)) {
+      matches.push(n);
     }
+  };
+
+  if (requireExplicitMarker) {
+    // Only extract IDs explicitly marked with #, "id", or right after an entity-type word (e.g. "#8", "id 8 and 7", "event 8 and 7")
+    const markedMatches = withoutDates.matchAll(/(?:#\s*(\d+)|\b(?:id|event|events|expense|expenses|transaction|transactions|tx|txs|reminder|reminders)\s*[:#]?\s*(\d+(?:\s*(?:,|and|&)\s*\d+)*))/gi);
+    for (const m of markedMatches) {
+      const group = m[1] || m[2] || '';
+      for (const d of group.match(/\d+/g) || []) pushValid(d);
+    }
+    return matches;
+  }
+
+  const numberTokens = withoutDates.match(/\b\d+\b/g);
+  if (numberTokens) {
+    for (const numStr of numberTokens) pushValid(numStr);
   }
   return matches;
+}
+
+function isExplicitDeleteConfirmation(text: string): boolean {
+  return /^(yes\s+delete|confirm\s+delete|please\s+delete\s+(?:it|them|both)|delete\s+(?:it|them|both)|yes\s+remove)(?:\s+(?:event|events|expense|expenses|transaction|transactions|reminder|reminders))?\s*[.!]?$/i.test(text.trim());
 }
 
 function isDeleteRequest(text: string): boolean {
@@ -1357,14 +1409,27 @@ function isDeleteRequest(text: string): boolean {
   if (/^\/(delete|delete_event|delete_expense|delete_tx|delete_transaction|remove|remove_event|remove_expense)\b/i.test(t)) {
     return true;
   }
-  if (/^(yes\s+delete|confirm\s+delete|please\s+delete|delete\s+them|delete\s+it|delete\s+both|yes\s+remove)\b/i.test(t)) {
+  if (isExplicitDeleteConfirmation(t)) {
     return true;
   }
-  const hasVerb = /\b(delete|remove|erase|discard|cancel)\b/i.test(t);
+  // Avoid hijacking reminders/notes/statements that mention "cancel" or "remove"
+  if (/^(remind\s+me|remember|don['’]?t\s+forget|note\s*:|i\s+had\s+to|i\s+need\s+to|need\s+to|going\s+to|plan\s+to)\b/i.test(t)) {
+    return false;
+  }
+  const hasExplicitVerb = /\b(delete|remove|erase|discard)\b/i.test(t);
+  const startsWithCancel = /^(?:please\s+)?cancel\s+(?:event|events|reminder|reminders|meeting|meetings|expense|expenses|transaction|transactions|tx|id|#\d+)\b/i.test(t);
   const hasTarget = /\b(event|events|reminder|reminders|meeting|meetings|expense|expenses|transaction|transactions|tx|txs|spend|bill|entry|entries|item|items|record|records)\b/i.test(t) ||
                     /\b(i['’]d|id['’]s|ids|id|#\d+)\b/i.test(t) ||
                     /\b(last|latest|recent)\b/i.test(t);
-  return hasVerb && hasTarget;
+  return (hasExplicitVerb && hasTarget) || startsWithCancel;
+}
+
+async function revertMatchedRemindersForTx(env: Env, txIds: number[], username: string): Promise<void> {
+  if (!txIds.length) return;
+  const placeholders = txIds.map(() => '?').join(',');
+  await env.DB.prepare(
+    `UPDATE personal_events SET status = 'PENDING', matched_tx_id = NULL WHERE matched_tx_id IN (${placeholders}) AND username = ?`
+  ).bind(...txIds, username).run();
 }
 
 async function handleDeleteRequest(
@@ -1388,8 +1453,16 @@ async function handleDeleteRequest(
     }
   }
 
-  // 2. Handle "delete last / latest" entry
-  const isLatest = /\b(last|latest|recent|most recent)\b/i.test(qLower);
+  // Strip command/boilerplate words once for both isLatest and phrase search
+  const searchPhrase = text
+    .replace(/^\/(?:delete|delete_event|delete_expense|delete_tx|delete_transaction|remove|remove_event|remove_expense)\b/i, '')
+    .replace(/\b(?:delete|remove|erase|cancel|discard|please|can you|my|the|event|events|reminder|reminders|meeting|meetings|note|notes|bill|payment|spend|item|items|record|records|entry|entries|expense|expenses|transaction|transactions|tx|txs)\b/gi, ' ')
+    .trim()
+    .replace(/\s+/g, ' ');
+
+  // 2. Handle standalone "delete last / latest" entry (ignore phrases like "delete last month's Netflix")
+  const leftoverAfterLatest = searchPhrase.replace(/\b(?:most\s+recent|last|latest|recent|one)\b/gi, ' ').trim();
+  const isLatest = /\b(last|latest|recent|most recent)\b/i.test(qLower) && leftoverAfterLatest.length === 0;
   if (isLatest) {
     if (isExpense) {
       const { results } = await env.DB.prepare(
@@ -1399,6 +1472,7 @@ async function handleDeleteRequest(
       if (!lastTx) {
         return 'ℹ️ No transactions found to delete in your records.';
       }
+      await revertMatchedRemindersForTx(env, [lastTx.id], username);
       await env.DB.prepare('DELETE FROM transactions WHERE id = ? AND username = ?').bind(lastTx.id, username).run();
       try {
         await env.VECTORIZE.deleteByIds([`tx-${lastTx.id}`]);
@@ -1422,18 +1496,19 @@ async function handleDeleteRequest(
     }
   }
 
-  // 3. Extract IDs directly from text
-  let ids = parseTargetIds(text);
+  // 3. Extract IDs directly from text (bare numbers allowed only for explicit slash commands or pure ID lists like "delete 8 and 7")
+  const pureIdList = /^\s*(?:(?:\/(?:delete|delete_event|delete_expense|delete_tx|delete_transaction|remove|remove_event|remove_expense)|delete|remove|erase|discard)\s+)?\d+(?:\s*(?:,|and|&|\s)\s*\d+)*\s*$/i.test(text);
+  let ids = parseTargetIds(text, !(explicitType || pureIdList));
 
-  // 4. If no IDs in text, inspect conversation history for follow-up confirmation (e.g. "yes delete events")
-  if (ids.length === 0 && chatId) {
+  // 4. Only inspect conversation history for explicit confirmations (e.g. "yes delete events"), matching explicit #<id> / "id <n>" markers
+  if (ids.length === 0 && chatId && isExplicitDeleteConfirmation(text)) {
     try {
       const { results: hist } = await env.DB.prepare(
-        'SELECT content FROM conversation_history WHERE chat_id = ? ORDER BY id DESC LIMIT 4'
-      ).bind(chatId).all();
+        'SELECT content FROM conversation_history WHERE chat_id = ? AND username = ? ORDER BY id DESC LIMIT 4'
+      ).bind(chatId, username).all();
       if (hist && hist.length > 0) {
         for (const row of hist as any[]) {
-          const histIds = parseTargetIds(row.content || '');
+          const histIds = parseTargetIds(row.content || '', true);
           if (histIds.length > 0) {
             ids = histIds;
             break;
@@ -1446,12 +1521,6 @@ async function handleDeleteRequest(
   }
 
   // 5. If no IDs found, search for matching records by title / description / entity
-  const searchPhrase = text
-    .replace(/^\/(?:delete|delete_event|delete_expense|delete_tx|delete_transaction|remove|remove_event|remove_expense)\b/i, '')
-    .replace(/\b(?:delete|remove|erase|cancel|discard|please|can you|my|the|event|events|expense|expenses|transaction|transactions)\b/gi, ' ')
-    .trim()
-    .replace(/\s+/g, ' ');
-
   if (ids.length === 0 && searchPhrase.length >= 2) {
     if (isExpense) {
       const { results } = await env.DB.prepare(
@@ -1463,6 +1532,7 @@ async function handleDeleteRequest(
 
       if (matches.length === 1) {
         const t = matches[0];
+        await revertMatchedRemindersForTx(env, [t.id], username);
         await env.DB.prepare('DELETE FROM transactions WHERE id = ? AND username = ?').bind(t.id, username).run();
         try { await env.VECTORIZE.deleteByIds([`tx-${t.id}`]); } catch {}
         const symbolMap: Record<string, string> = { USD: '$', INR: '₹', EUR: '€', GBP: '£' };
@@ -1528,6 +1598,7 @@ async function handleDeleteRequest(
     if (found.length > 0) {
       const foundIds = found.map(t => t.id);
       const delPlaceholders = foundIds.map(() => '?').join(',');
+      await revertMatchedRemindersForTx(env, foundIds, username);
       await env.DB.prepare(
         `DELETE FROM transactions WHERE id IN (${delPlaceholders}) AND username = ?`
       ).bind(...foundIds, username).run();
@@ -1619,7 +1690,7 @@ app.get('/', (c) => {
     runtime: 'Cloudflare Workers (V8 Edge)',
     database: 'Cloudflare D1 (SQLite)',
     vector_store: 'Cloudflare Vectorize',
-    ai_engine: 'Cloudflare Workers AI (Llama 3.3 70B & BGE-Small)',
+    ai_engine: `Cloudflare Workers AI (${c.env.RAG_MODEL || '@cf/google/gemma-4-26b-a4b-it'} & BGE-Small)`,
     telegram_configured: Boolean(c.env.TELEGRAM_BOT_TOKEN && c.env.TELEGRAM_CHAT_ID),
   });
 });
@@ -2320,21 +2391,28 @@ Instructions:
     { role: 'user', content: query },
   ];
 
+  // Use Gemma 4 26B by default for ~5x better Cloudflare Neurons efficiency (9,091 in / 27,273 out per 1M vs Llama 3.3 70B's 26,668 / 204,805)
+  const primaryRagModel = env.RAG_MODEL || '@cf/google/gemma-4-26b-a4b-it';
   try {
-    const aiRes = await env.AI.run('@cf/meta/llama-3.3-70b-instruct-fp8-fast', {
+    const ragPayload: Record<string, any> = {
       messages,
       max_tokens: 600,
       temperature: 0.2,
-    });
-    finalAnswer = (aiRes as any)?.response || '';
+    };
+    if (primaryRagModel.includes('gemma-4')) {
+      ragPayload.chat_template_kwargs = { enable_thinking: false };
+    }
+    const aiRes = await env.AI.run(primaryRagModel, ragPayload);
+    finalAnswer = extractAiText(aiRes);
   } catch (err) {
-    console.warn('Llama 3.3 failed, falling back to Gemma 4:', err);
+    console.warn(`${primaryRagModel} failed, falling back to Llama 3.1 8B FP8:`, err);
     try {
-      const fallbackRes = await env.AI.run('@cf/google/gemma-4-26b-a4b-it', {
+      const fallbackRes = await env.AI.run('@cf/meta/llama-3.1-8b-instruct-fp8', {
         messages,
         max_tokens: 600,
+        temperature: 0.2,
       });
-      finalAnswer = (fallbackRes as any)?.response || '';
+      finalAnswer = extractAiText(fallbackRes);
     } catch (e) {
       console.warn('Workers AI answer generation warning:', e);
     }
